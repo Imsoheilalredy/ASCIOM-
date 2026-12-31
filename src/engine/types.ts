@@ -258,6 +258,10 @@ export interface AdvancedConfig {
 
 export type ExportFormat = 'png' | 'jpeg' | 'webp' | 'svg' | 'txt' | 'gif' | 'webm' | 'mp4';
 
+export type VideoRangeMode = 'full' | 'trim' | 'custom';
+export type VideoResolutionPreset = 'source' | '1080p' | '720p' | 'preview';
+export type VideoQualityPreset = 'standard' | 'high' | 'ultra';
+
 export interface ExportConfig {
   format: ExportFormat;
   filename: string;
@@ -269,6 +273,9 @@ export interface ExportConfig {
   fps: number;
   duration: number;
   keepAudio: boolean;
+  videoRangeMode?: VideoRangeMode;
+  videoResolution?: VideoResolutionPreset;
+  videoQuality?: VideoQualityPreset;
 }
 
 export interface StudioState {

@@ -275,9 +275,12 @@ export function createDefaultStudioState(): StudioState {
       transparent: false,
       svgFilters: true,
       svgGroups: true,
-      fps: 18,
-      duration: 3,
+      fps: 30,
+      duration: 5,
       keepAudio: true,
+      videoRangeMode: 'full',
+      videoResolution: 'source',
+      videoQuality: 'high',
     },
   };
 }
