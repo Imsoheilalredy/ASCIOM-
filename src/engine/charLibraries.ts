@@ -93,7 +93,7 @@ export function getCalibratedChars(
   calibrate: boolean,
   reverseOrder: boolean
 ): string[] {
-  const unique = Array.from(new Set(rawChars.split('')));
+  const unique = Array.from(new Set(Array.from(rawChars)));
   if (unique.length < 2) {
     return reverseOrder ? ['#', ' '] : [' ', '#'];
   }
@@ -130,6 +130,15 @@ export function getCalibratedChars(
   return reverseOrder ? [...sorted].reverse() : sorted;
 }
 
+export function prepareCustomPhraseChars(customStr: string): string[] {
+  const cleaned = customStr.replace(/[\r\n]+/g, ' ');
+  if (!cleaned.trim()) {
+    return Array.from('ASCIOM ');
+  }
+  const withSeparator = cleaned.length > 1 && !cleaned.endsWith(' ') ? `${cleaned} ` : cleaned;
+  return Array.from(withSeparator);
+}
+
 export function resolveEngineCharSet(
   libKey: CharLibraryKey,
   customStr: string,
@@ -139,8 +148,10 @@ export function resolveEngineCharSet(
 ): string[] {
   const raw =
     libKey === 'custom'
-      ? customStr.trim().length >= 2
-        ? customStr
+      ? customStr.trim().length >= 1
+        ? customStr.includes(' ')
+          ? customStr
+          : ` ${customStr}`
         : ' ASCIOM'
       : CHAR_LIBRARIES[libKey]?.chars || CHAR_LIBRARIES.standard.chars;
   return getCalibratedChars(raw, fontFamily, calibrate && libKey !== 'random', reverseOrder);

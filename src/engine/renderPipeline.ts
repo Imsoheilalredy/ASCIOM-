@@ -1,4 +1,4 @@
-import { resolveEngineCharSet } from './charLibraries';
+import { prepareCustomPhraseChars, resolveEngineCharSet } from './charLibraries';
 import {
   adjustColorHSL,
   analyzePixelGrid,
@@ -113,13 +113,17 @@ function renderClassic(
   const grid = analyzePixelGrid(imgData.data, w, h, cellW, stepY, p.brightness, p.contrast, p.edgeBoost);
   applyTemporalCoherence(grid.lumaArr, state, scratch);
 
-  const chars = resolveEngineCharSet(
-    p.library,
-    p.customChars,
-    p.fontFamily,
-    p.calibrateDensity,
-    p.reverseOrder
-  );
+  const isCustomPhrase = p.library === 'custom' && (p.customMode ?? 'phrase') === 'phrase';
+  const phraseChars = isCustomPhrase ? prepareCustomPhraseChars(p.customChars) : [];
+  const chars = isCustomPhrase
+    ? phraseChars
+    : resolveEngineCharSet(
+        p.library,
+        p.customChars,
+        p.fontFamily,
+        p.calibrateDensity,
+        p.reverseOrder
+      );
 
   ctx.clearRect(0, 0, w, h);
   if (!p.transparentBg && !forceTransparent) {
@@ -155,8 +159,11 @@ function renderClassic(
       let lum = grid.lumaArr[i];
       if (p.threshold > 0) lum = lum * 255 >= p.threshold ? 1 : 0;
       if (p.invert) lum = 1 - lum;
-      const ch =
-        p.library === 'random'
+      const ch = isCustomPhrase
+        ? lum < 0.08
+          ? ' '
+          : phraseChars[i % phraseChars.length]
+        : p.library === 'random'
           ? lum < 0.08
             ? ' '
             : chars[Math.floor(seededRand(i + p.randomSeed) * chars.length)]
@@ -164,6 +171,8 @@ function renderClassic(
       line += ch;
       if (ch !== ' ') {
         const x = c * cellW;
+        const alpha = isCustomPhrase ? clamp(0.18 + lum * 0.82, 0.18, 1) : 1;
+        if (isCustomPhrase) ctx.globalAlpha = alpha;
         ctx.fillText(ch, x, y);
         if (group) {
           group.elements.push({
@@ -172,6 +181,7 @@ function renderClassic(
             y: y + cellH * 0.85,
             ch,
             color: p.fgColor,
+            opacity: alpha,
             size: cellH,
             font: p.fontFamily,
           });
@@ -180,6 +190,7 @@ function renderClassic(
     }
     lines.push(line);
   }
+  if (isCustomPhrase) ctx.globalAlpha = 1;
 
   if (group) vectorOut!.push(group);
   return { cols: grid.cols, rows: grid.rows, asciiText: lines.join('\n') };
@@ -219,7 +230,13 @@ function renderLayered(
 
   p.layers.forEach((layer, li) => {
     if (!layer.visible || layer.opacity <= 0.01) return;
-    const chars = resolveEngineCharSet(layer.library, state.classic.customChars, font, true, false);
+    const layerCustomStr = layer.customChars ?? state.classic.customChars;
+    const isLayerPhrase =
+      layer.library === 'custom' && (layer.customMode ?? state.classic.customMode ?? 'phrase') === 'phrase';
+    const layerPhrase = isLayerPhrase ? prepareCustomPhraseChars(layerCustomStr) : [];
+    const chars = isLayerPhrase
+      ? layerPhrase
+      : resolveEngineCharSet(layer.library, layerCustomStr, font, true, false);
     const blendCss =
       layer.blend === 'source-over'
         ? 'normal'
@@ -259,7 +276,11 @@ function renderLayered(
           continue;
         }
         const norm = (lum - minL) / Math.max(0.05, maxL - minL);
-        const ch = chars[clamp(Math.floor(norm * (chars.length - 1)), 0, chars.length - 1)];
+        const ch = isLayerPhrase
+          ? norm < 0.06
+            ? ' '
+            : layerPhrase[i % layerPhrase.length]
+          : chars[clamp(Math.floor(norm * (chars.length - 1)), 0, chars.length - 1)];
         rowStr += ch;
         if (ch === ' ') continue;
         const color = useSrcCol
@@ -311,7 +332,13 @@ function renderChromatic(
   const grid = analyzePixelGrid(imgData.data, w, h, cellW, cellH, 0, p.contrast, 14);
   applyTemporalCoherence(grid.lumaArr, state, scratch);
 
-  const chars = resolveEngineCharSet(p.library, state.classic.customChars, p.fontFamily, true, false);
+  const chromCustomStr = p.customChars ?? state.classic.customChars;
+  const isChromPhrase =
+    p.library === 'custom' && (p.customMode ?? state.classic.customMode ?? 'phrase') === 'phrase';
+  const chromPhrase = isChromPhrase ? prepareCustomPhraseChars(chromCustomStr) : [];
+  const chars = isChromPhrase
+    ? chromPhrase
+    : resolveEngineCharSet(p.library, chromCustomStr, p.fontFamily, true, false);
   ctx.clearRect(0, 0, w, h);
   if (!p.transparentBg && !forceTransparent) {
     ctx.fillStyle = p.bgColor;
@@ -341,7 +368,11 @@ function renderChromatic(
         for (let c = 0; c < grid.cols; c++) {
           const i = r * grid.cols + c;
           const val = (pass.ch === 0 ? grid.rArr[i] : pass.ch === 1 ? grid.gArr[i] : grid.bArr[i]) / 255;
-          const ch = chars[clamp(Math.floor(val * (chars.length - 1)), 0, chars.length - 1)];
+          const ch = isChromPhrase
+            ? val < 0.1
+              ? ' '
+              : chromPhrase[i % chromPhrase.length]
+            : chars[clamp(Math.floor(val * (chars.length - 1)), 0, chars.length - 1)];
           rowStr += ch;
           if (ch !== ' ') {
             const x = c * cellW + pass.dx;
@@ -391,7 +422,11 @@ function renderChromatic(
         continue;
       }
       const lum = grid.lumaArr[i];
-      const ch = chars[clamp(Math.floor(lum * (chars.length - 1)), 0, chars.length - 1)];
+      const ch = isChromPhrase
+        ? lum < 0.06
+          ? ' '
+          : chromPhrase[i % chromPhrase.length]
+        : chars[clamp(Math.floor(lum * (chars.length - 1)), 0, chars.length - 1)];
       line += ch;
       if (ch === ' ') continue;
 
@@ -447,7 +482,13 @@ function renderLuminous(
   const grid = analyzePixelGrid(imgData.data, w, h, cellW, cellH, 4, p.contrast, 18);
   applyTemporalCoherence(grid.lumaArr, state, scratch);
 
-  const chars = resolveEngineCharSet(p.library, state.classic.customChars, state.classic.fontFamily, true, false);
+  const lumCustomStr = p.customChars ?? state.classic.customChars;
+  const isLumPhrase =
+    p.library === 'custom' && (p.customMode ?? state.classic.customMode ?? 'phrase') === 'phrase';
+  const lumPhrase = isLumPhrase ? prepareCustomPhraseChars(lumCustomStr) : [];
+  const chars = isLumPhrase
+    ? lumPhrase
+    : resolveEngineCharSet(p.library, lumCustomStr, state.classic.fontFamily, true, false);
   ctx.clearRect(0, 0, w, h);
   if (!p.transparentBg && !forceTransparent) {
     const bgV = Math.round((1 - clamp(p.bgDarkness, 0.7, 1)) * 45);
@@ -479,7 +520,11 @@ function renderLuminous(
     for (let c = 0; c < grid.cols; c++) {
       const i = r * grid.cols + c;
       const lum = Math.pow(grid.lumaArr[i], p.falloff);
-      const ch = chars[clamp(Math.floor(lum * (chars.length - 1)), 0, chars.length - 1)];
+      const ch = isLumPhrase
+        ? lum < 0.05
+          ? ' '
+          : lumPhrase[i % lumPhrase.length]
+        : chars[clamp(Math.floor(lum * (chars.length - 1)), 0, chars.length - 1)];
       line += ch;
       if (ch === ' ' || lum < 0.05) continue;
 

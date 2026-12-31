@@ -35,9 +35,12 @@ export type CharLibraryKey =
   | 'random'
   | 'custom';
 
+export type CustomCharMode = 'phrase' | 'ramp';
+
 export interface ClassicConfig {
   library: CharLibraryKey;
   customChars: string;
+  customMode?: CustomCharMode;
   calibrateDensity: boolean;
   reverseOrder: boolean;
   cellSize: number;
@@ -61,6 +64,8 @@ export interface AsciiLayer {
   name: string;
   visible: boolean;
   library: CharLibraryKey;
+  customChars?: string;
+  customMode?: CustomCharMode;
   opacity: number;
   brightness: number;
   density: number;
@@ -94,6 +99,8 @@ export type ChromaticColorMode =
 export interface ChromaticConfig {
   colorMode: ChromaticColorMode;
   library: CharLibraryKey;
+  customChars?: string;
+  customMode?: CustomCharMode;
   cellSize: number;
   intensity: number;
   saturation: number;
@@ -123,6 +130,8 @@ export interface LuminousConfig {
   style: LuminousStyle;
   glowMode: 'multilayer' | 'soft' | 'hard';
   library: CharLibraryKey;
+  customChars?: string;
+  customMode?: CustomCharMode;
   cellSize: number;
   lightColor: string;
   glowIntensity: number;

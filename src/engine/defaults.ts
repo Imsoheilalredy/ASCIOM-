@@ -90,7 +90,8 @@ export function createDefaultStudioState(): StudioState {
     crtChainEnabled: false,
     classic: {
       library: 'standard',
-      customChars: ' .:-=+*#%@ASCIOM',
+      customChars: 'ASCIOM ',
+      customMode: 'phrase',
       calibrateDensity: true,
       reverseOrder: false,
       cellSize: 8,
@@ -165,6 +166,8 @@ export function createDefaultStudioState(): StudioState {
     chromatic: {
       colorMode: 'rgb',
       library: 'standard',
+      customChars: 'ASCIOM ',
+      customMode: 'phrase',
       cellSize: 8,
       intensity: 1.05,
       saturation: 1.25,
@@ -184,6 +187,8 @@ export function createDefaultStudioState(): StudioState {
       style: 'blue_phosphor',
       glowMode: 'multilayer',
       library: 'dense',
+      customChars: 'ASCIOM ',
+      customMode: 'phrase',
       cellSize: 8,
       lightColor: '#5ea2ff',
       glowIntensity: 1.35,
