@@ -212,7 +212,7 @@ export default function App() {
   const dragCounterRef = useRef<number>(0);
   const toastTimerRef = useRef<number | null>(null);
 
-  // Mask drawing pointer state
+  // Mask drawing pointer state & Undo/Redo history
   const maskDrawRef = useRef<{
     active: boolean;
     startX: number;
@@ -220,6 +220,7 @@ export default function App() {
     lastX: number;
     lastY: number;
     points: { x: number; y: number }[];
+    preStrokeSnapshot: { data: ImageData; hasCustomMask: boolean } | null;
   }>({
     active: false,
     startX: 0,
@@ -227,7 +228,46 @@ export default function App() {
     lastX: 0,
     lastY: 0,
     points: [],
+    preStrokeSnapshot: null,
   });
+  const maskUndoStackRef = useRef<{ data: ImageData; hasCustomMask: boolean }[]>([]);
+  const maskRedoStackRef = useRef<{ data: ImageData; hasCustomMask: boolean }[]>([]);
+  const [canUndoMask, setCanUndoMask] = useState<boolean>(false);
+  const [canRedoMask, setCanRedoMask] = useState<boolean>(false);
+  const [isMaskDrawing, setIsMaskDrawing] = useState<boolean>(false);
+  const polygonPointsRef = useRef<{ x: number; y: number }[]>([]);
+  const [polygonPointCount, setPolygonPointCount] = useState<number>(0);
+  const maskRenderRafRef = useRef<number | null>(null);
+
+  const syncMaskHistoryFlags = useCallback(() => {
+    setCanUndoMask(maskUndoStackRef.current.length > 0);
+    setCanRedoMask(maskRedoStackRef.current.length > 0);
+  }, []);
+
+  const captureMaskSnapshot = useCallback((): { data: ImageData; hasCustomMask: boolean } | null => {
+    const maskCanvas = maskCanvasRef.current;
+    if (!maskCanvas || maskCanvas.width === 0 || maskCanvas.height === 0) return null;
+    const mctx = maskCanvas.getContext('2d', { willReadFrequently: true });
+    if (!mctx) return null;
+    return {
+      data: mctx.getImageData(0, 0, maskCanvas.width, maskCanvas.height),
+      hasCustomMask: hasCustomMaskRef.current,
+    };
+  }, []);
+
+  const pushMaskSnapshot = useCallback(
+    (snap?: { data: ImageData; hasCustomMask: boolean } | null) => {
+      const s = snap ?? captureMaskSnapshot();
+      if (!s) return;
+      maskUndoStackRef.current.push(s);
+      if (maskUndoStackRef.current.length > 25) {
+        maskUndoStackRef.current.shift();
+      }
+      maskRedoStackRef.current = [];
+      syncMaskHistoryFlags();
+    },
+    [captureMaskSnapshot, syncMaskHistoryFlags]
+  );
 
   // Load saved projects from IndexedDB on startup
   useEffect(() => {
@@ -274,7 +314,7 @@ export default function App() {
     const octx = overlay.getContext('2d');
     if (!octx) return;
     octx.clearRect(0, 0, overlay.width, overlay.height);
-    if (!hasCustomMaskRef.current) return;
+    if (!hasCustomMaskRef.current || !stateRef.current.compose.showMaskOverlay) return;
 
     const mctx = maskCanvas.getContext('2d', { willReadFrequently: true });
     if (!mctx) return;
@@ -476,6 +516,12 @@ export default function App() {
       mctx.fillStyle = '#ffffff';
       mctx.fillRect(0, 0, w, h);
       hasCustomMaskRef.current = false;
+      maskUndoStackRef.current = [];
+      maskRedoStackRef.current = [];
+      polygonPointsRef.current = [];
+      setPolygonPointCount(0);
+      setIsMaskDrawing(false);
+      syncMaskHistoryFlags();
       if (overlayCanvasRef.current) {
         overlayCanvasRef.current.width = w;
         overlayCanvasRef.current.height = h;
@@ -483,7 +529,7 @@ export default function App() {
         octx?.clearRect(0, 0, w, h);
       }
     },
-    [ensureOffscreenCanvases]
+    [ensureOffscreenCanvases, syncMaskHistoryFlags]
   );
 
   // Load Image from Data URL or Object URL
@@ -1079,15 +1125,43 @@ export default function App() {
           target.tagName === 'SELECT' ||
           target.isContentEditable);
 
+      if (!inField && stateRef.current.activeEngine === 'compose' && polygonPointsRef.current.length > 0) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          handleFinishPolygon();
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          handleCancelPolygon();
+          return;
+        }
+      }
+
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         if (inField) return;
         e.preventDefault();
-        if (e.shiftKey) handleRedo();
-        else handleUndo();
+        if (e.shiftKey) {
+          if (stateRef.current.activeEngine === 'compose' && maskRedoStackRef.current.length > 0) {
+            handleRedoMask();
+          } else {
+            handleRedo();
+          }
+        } else {
+          if (stateRef.current.activeEngine === 'compose' && maskUndoStackRef.current.length > 0) {
+            handleUndoMask();
+          } else {
+            handleUndo();
+          }
+        }
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') {
         if (inField) return;
         e.preventDefault();
-        handleRedo();
+        if (stateRef.current.activeEngine === 'compose' && maskRedoStackRef.current.length > 0) {
+          handleRedoMask();
+        } else {
+          handleRedo();
+        }
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'o') {
         e.preventDefault();
         imageInputRef.current?.click();
@@ -1203,7 +1277,150 @@ export default function App() {
     [handleSeekVideo, stopPlayback, videoCurrentTime]
   );
 
-  // Composition Mask handlers
+  // Composition Mask helpers & handlers (Mobile Touch + Polygon + Undo/Redo)
+  const scheduleMaskRender = useCallback(() => {
+    if (maskRenderRafRef.current !== null) return;
+    maskRenderRafRef.current = window.requestAnimationFrame(() => {
+      maskRenderRafRef.current = null;
+      renderFrameNow();
+    });
+  }, [renderFrameNow]);
+
+  const drawPolygonPreview = useCallback(
+    (pts: { x: number; y: number }[], hoverPt?: { x: number; y: number }) => {
+      const overlay = overlayCanvasRef.current;
+      if (!overlay) return;
+      const octx = overlay.getContext('2d');
+      if (!octx) return;
+      drawMaskOverlay();
+      if (pts.length === 0) return;
+
+      octx.save();
+      octx.strokeStyle = '#7DB8FF';
+      octx.fillStyle = 'rgba(110,168,254,0.22)';
+      octx.lineWidth = Math.max(2, overlay.width / 320);
+      octx.setLineDash([6, 4]);
+      octx.beginPath();
+      octx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length; i++) {
+        octx.lineTo(pts[i].x, pts[i].y);
+      }
+      if (hoverPt) {
+        octx.lineTo(hoverPt.x, hoverPt.y);
+      }
+      if (pts.length >= 3) {
+        octx.closePath();
+        octx.fill();
+      }
+      octx.stroke();
+      octx.setLineDash([]);
+
+      // Draw clickable vertices (highlight first vertex when ready to close)
+      const r = Math.max(4, overlay.width / 150);
+      for (let i = 0; i < pts.length; i++) {
+        octx.beginPath();
+        octx.arc(pts[i].x, pts[i].y, i === 0 && pts.length >= 3 ? r * 1.45 : r, 0, Math.PI * 2);
+        octx.fillStyle = i === 0 && pts.length >= 3 ? '#34d399' : '#ffffff';
+        octx.fill();
+        octx.strokeStyle = '#0b1020';
+        octx.lineWidth = 1.5;
+        octx.stroke();
+      }
+      octx.restore();
+    },
+    [drawMaskOverlay]
+  );
+
+  const handleFinishPolygon = useCallback(() => {
+    const pts = polygonPointsRef.current;
+    const maskCanvas = maskCanvasRef.current;
+    if (!maskCanvas || pts.length < 3) {
+      polygonPointsRef.current = [];
+      setPolygonPointCount(0);
+      drawMaskOverlay();
+      return;
+    }
+
+    pushMaskSnapshot();
+    const mctx = maskCanvas.getContext('2d')!;
+    if (!hasCustomMaskRef.current) {
+      mctx.fillStyle = '#000000';
+      mctx.fillRect(0, 0, maskCanvas.width, maskCanvas.height);
+      hasCustomMaskRef.current = true;
+    }
+    mctx.save();
+    mctx.fillStyle = '#ffffff';
+    mctx.beginPath();
+    mctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length; i++) mctx.lineTo(pts[i].x, pts[i].y);
+    mctx.closePath();
+    mctx.fill();
+    mctx.restore();
+
+    if (stateRef.current.compose.feather > 0) {
+      modifyMaskCanvas(maskCanvas, 'feather', stateRef.current.compose.feather);
+    }
+
+    polygonPointsRef.current = [];
+    setPolygonPointCount(0);
+    renderFrameNow();
+  }, [drawMaskOverlay, pushMaskSnapshot, renderFrameNow]);
+
+  const handleCancelPolygon = useCallback(() => {
+    polygonPointsRef.current = [];
+    setPolygonPointCount(0);
+    drawMaskOverlay();
+  }, [drawMaskOverlay]);
+
+  // Clear draft polygon if user switches tool or leaves compose engine
+  useEffect(() => {
+    if (state.activeEngine !== 'compose' || state.compose.tool !== 'polygon') {
+      if (polygonPointsRef.current.length > 0) {
+        polygonPointsRef.current = [];
+        setPolygonPointCount(0);
+        drawMaskOverlay();
+      }
+    }
+  }, [state.activeEngine, state.compose.tool, drawMaskOverlay]);
+
+  const handleUndoMask = useCallback(() => {
+    const maskCanvas = maskCanvasRef.current;
+    if (!maskCanvas || maskUndoStackRef.current.length === 0) return;
+    if (polygonPointsRef.current.length > 0) {
+      polygonPointsRef.current = [];
+      setPolygonPointCount(0);
+    }
+    const currentSnap = captureMaskSnapshot();
+    const prevSnap = maskUndoStackRef.current.pop()!;
+    if (currentSnap) {
+      maskRedoStackRef.current.push(currentSnap);
+    }
+    const mctx = maskCanvas.getContext('2d')!;
+    mctx.putImageData(prevSnap.data, 0, 0);
+    hasCustomMaskRef.current = prevSnap.hasCustomMask;
+    syncMaskHistoryFlags();
+    renderFrameNow();
+  }, [captureMaskSnapshot, renderFrameNow, syncMaskHistoryFlags]);
+
+  const handleRedoMask = useCallback(() => {
+    const maskCanvas = maskCanvasRef.current;
+    if (!maskCanvas || maskRedoStackRef.current.length === 0) return;
+    if (polygonPointsRef.current.length > 0) {
+      polygonPointsRef.current = [];
+      setPolygonPointCount(0);
+    }
+    const currentSnap = captureMaskSnapshot();
+    const nextSnap = maskRedoStackRef.current.pop()!;
+    if (currentSnap) {
+      maskUndoStackRef.current.push(currentSnap);
+    }
+    const mctx = maskCanvas.getContext('2d')!;
+    mctx.putImageData(nextSnap.data, 0, 0);
+    hasCustomMaskRef.current = nextSnap.hasCustomMask;
+    syncMaskHistoryFlags();
+    renderFrameNow();
+  }, [captureMaskSnapshot, renderFrameNow, syncMaskHistoryFlags]);
+
   const handleMaskPointerDown = useCallback(
     (x: number, y: number) => {
       ensureOffscreenCanvases();
@@ -1211,6 +1428,37 @@ export default function App() {
       const srcCanvas = srcCanvasRef.current!;
       const mctx = maskCanvas.getContext('2d')!;
       const tool = stateRef.current.compose.tool;
+
+      // Point-by-point Polygon tool
+      if (tool === 'polygon') {
+        const pts = polygonPointsRef.current;
+        const closeRadius = Math.max(16, maskCanvas.width / 36);
+        if (pts.length >= 3) {
+          const distToFirst = Math.hypot(x - pts[0].x, y - pts[0].y);
+          if (distToFirst <= closeRadius) {
+            handleFinishPolygon();
+            return;
+          }
+        }
+        pts.push({ x, y });
+        setPolygonPointCount(pts.length);
+        drawPolygonPreview(pts);
+        return;
+      }
+
+      const preSnap = captureMaskSnapshot();
+
+      if (tool === 'wand') {
+        pushMaskSnapshot(preSnap);
+        if (!hasCustomMaskRef.current) {
+          mctx.fillStyle = '#000000';
+          mctx.fillRect(0, 0, maskCanvas.width, maskCanvas.height);
+          hasCustomMaskRef.current = true;
+        }
+        magicWandFillMask(srcCanvas, maskCanvas, x, y, stateRef.current.compose.wandTolerance);
+        renderFrameNow();
+        return;
+      }
 
       if (!hasCustomMaskRef.current && tool !== 'eraser') {
         mctx.fillStyle = '#000000';
@@ -1220,12 +1468,6 @@ export default function App() {
         hasCustomMaskRef.current = true;
       }
 
-      if (tool === 'wand') {
-        magicWandFillMask(srcCanvas, maskCanvas, x, y, stateRef.current.compose.wandTolerance);
-        renderFrameNow();
-        return;
-      }
-
       maskDrawRef.current = {
         active: true,
         startX: x,
@@ -1233,7 +1475,9 @@ export default function App() {
         lastX: x,
         lastY: y,
         points: [{ x, y }],
+        preStrokeSnapshot: preSnap,
       };
+      setIsMaskDrawing(true);
 
       if (tool === 'brush' || tool === 'eraser') {
         mctx.save();
@@ -1242,20 +1486,34 @@ export default function App() {
         mctx.arc(x, y, stateRef.current.compose.brushSize / 2, 0, Math.PI * 2);
         mctx.fill();
         mctx.restore();
-        renderFrameNow();
+        scheduleMaskRender();
       }
     },
-    [ensureOffscreenCanvases, renderFrameNow]
+    [
+      captureMaskSnapshot,
+      drawPolygonPreview,
+      ensureOffscreenCanvases,
+      handleFinishPolygon,
+      pushMaskSnapshot,
+      renderFrameNow,
+      scheduleMaskRender,
+    ]
   );
 
   const handleMaskPointerMove = useCallback(
     (x: number, y: number) => {
+      const tool = stateRef.current.compose.tool;
+      if (tool === 'polygon') {
+        if (polygonPointsRef.current.length > 0) {
+          drawPolygonPreview(polygonPointsRef.current, { x, y });
+        }
+        return;
+      }
       if (!maskDrawRef.current.active) return;
       const maskCanvas = maskCanvasRef.current;
       const overlay = overlayCanvasRef.current;
       if (!maskCanvas || !overlay) return;
 
-      const tool = stateRef.current.compose.tool;
       if (tool === 'brush' || tool === 'eraser') {
         const mctx = maskCanvas.getContext('2d')!;
         mctx.save();
@@ -1268,20 +1526,42 @@ export default function App() {
         mctx.lineTo(x, y);
         mctx.stroke();
         mctx.restore();
+
+        // Instant visual stroke feedback on overlay for smooth mobile painting
+        const octx = overlay.getContext('2d');
+        if (octx) {
+          octx.save();
+          octx.strokeStyle =
+            tool === 'eraser' ? 'rgba(244,63,94,0.55)' : 'rgba(110,168,254,0.55)';
+          octx.lineWidth = stateRef.current.compose.brushSize;
+          octx.lineCap = 'round';
+          octx.lineJoin = 'round';
+          octx.beginPath();
+          octx.moveTo(maskDrawRef.current.lastX, maskDrawRef.current.lastY);
+          octx.lineTo(x, y);
+          octx.stroke();
+          octx.restore();
+        }
+
         maskDrawRef.current.lastX = x;
         maskDrawRef.current.lastY = y;
-        renderFrameNow();
+        scheduleMaskRender();
       } else {
         maskDrawRef.current.lastX = x;
         maskDrawRef.current.lastY = y;
-        maskDrawRef.current.points.push({ x, y });
+        const pts = maskDrawRef.current.points;
+        const lastPt = pts[pts.length - 1];
+        if (!lastPt || Math.hypot(x - lastPt.x, y - lastPt.y) >= 2.5) {
+          pts.push({ x, y });
+        }
 
         const octx = overlay.getContext('2d')!;
         drawMaskOverlay();
         octx.save();
         octx.strokeStyle = '#7DB8FF';
         octx.fillStyle = 'rgba(110,168,254,0.22)';
-        octx.lineWidth = 2;
+        octx.lineWidth = Math.max(2, overlay.width / 320);
+        octx.setLineDash([6, 4]);
         octx.beginPath();
         if (tool === 'rect') {
           octx.rect(
@@ -1297,7 +1577,6 @@ export default function App() {
           const cy = (y + maskDrawRef.current.startY) / 2;
           octx.ellipse(cx, cy, Math.max(1, rx), Math.max(1, ry), 0, 0, Math.PI * 2);
         } else {
-          const pts = maskDrawRef.current.points;
           octx.moveTo(pts[0].x, pts[0].y);
           for (let i = 1; i < pts.length; i++) octx.lineTo(pts[i].x, pts[i].y);
           octx.closePath();
@@ -1307,18 +1586,31 @@ export default function App() {
         octx.restore();
       }
     },
-    [drawMaskOverlay, renderFrameNow]
+    [drawMaskOverlay, drawPolygonPreview, scheduleMaskRender]
   );
 
   const handleMaskPointerUp = useCallback(
     (x: number, y: number) => {
       if (!maskDrawRef.current.active) return;
       maskDrawRef.current.active = false;
+      setIsMaskDrawing(false);
+
+      if (maskRenderRafRef.current !== null) {
+        window.cancelAnimationFrame(maskRenderRafRef.current);
+        maskRenderRafRef.current = null;
+      }
+
+      const preSnap = maskDrawRef.current.preStrokeSnapshot;
+      maskDrawRef.current.preStrokeSnapshot = null;
+      if (preSnap) {
+        pushMaskSnapshot(preSnap);
+      }
+
       const maskCanvas = maskCanvasRef.current;
       if (!maskCanvas) return;
 
       const tool = stateRef.current.compose.tool;
-      if (tool !== 'brush' && tool !== 'eraser' && tool !== 'wand') {
+      if (tool !== 'brush' && tool !== 'eraser' && tool !== 'wand' && tool !== 'polygon') {
         const mctx = maskCanvas.getContext('2d')!;
         mctx.save();
         mctx.fillStyle = '#ffffff';
@@ -1349,14 +1641,37 @@ export default function App() {
         if (stateRef.current.compose.feather > 0) {
           modifyMaskCanvas(maskCanvas, 'feather', stateRef.current.compose.feather);
         }
-        renderFrameNow();
       }
+      renderFrameNow();
     },
-    [renderFrameNow]
+    [pushMaskSnapshot, renderFrameNow]
   );
+
+  // Cleanly roll back an in-progress stroke if a 2nd finger starts Pinch-to-Zoom
+  const handleMaskPointerCancel = useCallback(() => {
+    if (!maskDrawRef.current.active) return;
+    maskDrawRef.current.active = false;
+    setIsMaskDrawing(false);
+
+    if (maskRenderRafRef.current !== null) {
+      window.cancelAnimationFrame(maskRenderRafRef.current);
+      maskRenderRafRef.current = null;
+    }
+
+    const preSnap = maskDrawRef.current.preStrokeSnapshot;
+    maskDrawRef.current.preStrokeSnapshot = null;
+    const maskCanvas = maskCanvasRef.current;
+    if (preSnap && maskCanvas) {
+      const mctx = maskCanvas.getContext('2d')!;
+      mctx.putImageData(preSnap.data, 0, 0);
+      hasCustomMaskRef.current = preSnap.hasCustomMask;
+    }
+    renderFrameNow();
+  }, [renderFrameNow]);
 
   const handleAutoDetectSubject = useCallback(() => {
     if (!srcCanvasRef.current || !maskCanvasRef.current) return;
+    pushMaskSnapshot();
     const pct = detectSubjectToMask(
       srcCanvasRef.current,
       maskCanvasRef.current,
@@ -1367,16 +1682,21 @@ export default function App() {
     hasCustomMaskRef.current = true;
     renderFrameNow();
     showToast('success', `Detected subject mask (${pct}% foreground area)`);
-  }, [renderFrameNow, showToast]);
+  }, [pushMaskSnapshot, renderFrameNow, showToast]);
 
   const handleMaskAction = useCallback(
     (op: 'invert' | 'expand' | 'contract' | 'feather' | 'clear') => {
       if (!maskCanvasRef.current) return;
+      pushMaskSnapshot();
       modifyMaskCanvas(maskCanvasRef.current, op, stateRef.current.compose.feather);
       hasCustomMaskRef.current = op !== 'clear';
+      if (op === 'clear') {
+        polygonPointsRef.current = [];
+        setPolygonPointCount(0);
+      }
       renderFrameNow();
     },
-    [renderFrameNow]
+    [pushMaskSnapshot, renderFrameNow]
   );
 
   const handleExtractPalette = useCallback(() => {
@@ -1852,6 +2172,10 @@ export default function App() {
               setIsFitZoom(false);
               setZoom((z) => clamp(Number((z * (deltaY < 0 ? 1.1 : 0.91)).toFixed(2)), 0.25, 6));
             }}
+            onSetZoom={(nextZoom) => {
+              setIsFitZoom(false);
+              setZoom(clamp(Number(nextZoom.toFixed(3)), 0.25, 6));
+            }}
             onSetPan={setPan}
             onToggleFullscreen={handleToggleFullscreen}
             onTogglePlay={handleTogglePlay}
@@ -1864,6 +2188,15 @@ export default function App() {
             onMaskPointerDown={handleMaskPointerDown}
             onMaskPointerMove={handleMaskPointerMove}
             onMaskPointerUp={handleMaskPointerUp}
+            onMaskPointerCancel={handleMaskPointerCancel}
+            canUndoMask={canUndoMask}
+            canRedoMask={canRedoMask}
+            onUndoMask={handleUndoMask}
+            onRedoMask={handleRedoMask}
+            isMaskDrawing={isMaskDrawing}
+            polygonPointCount={polygonPointCount}
+            onFinishPolygon={handleFinishPolygon}
+            onCancelPolygon={handleCancelPolygon}
           />
         </div>
 
