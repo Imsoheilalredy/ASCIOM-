@@ -659,8 +659,9 @@ async function exportWithMediaRecorder(
     throw new Error('Canvas stream capture is not supported in this browser.');
   }
 
+  // Avoid hardcoding low H.264 level (e.g. avc1.42E01E caps at SD 720x480 and fails on HD/Original)
   const mimeCandidates = preferMp4
-    ? ['video/mp4;codecs=avc1.42E01E', 'video/mp4;codecs=avc1', 'video/mp4']
+    ? ['video/mp4;codecs=avc1', 'video/mp4']
     : ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
   const chosenMime = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
   const actualExt: 'mp4' | 'webm' = chosenMime.includes('mp4') ? 'mp4' : 'webm';
@@ -751,9 +752,21 @@ async function exportWithMediaRecorder(
         `Recording ${actualExt.toUpperCase()} (${(frameIndex / fps).toFixed(1)}s / ${range.duration.toFixed(1)}s)…`
       );
     }
-  } finally {
-    if (recorder.state !== 'inactive') {
+    if (recorder.state === 'recording') {
+      try {
+        recorder.requestData();
+      } catch {
+        // ignore
+      }
       recorder.stop();
+    }
+  } catch (err) {
+    if (recorder.state !== 'inactive') {
+      try {
+        recorder.stop();
+      } catch {
+        // ignore
+      }
     }
     stream.getTracks().forEach((tr) => tr.stop());
     if (isRealVid && videoEl) {
@@ -764,9 +777,24 @@ async function exportWithMediaRecorder(
         // ignore
       }
     }
+    throw err;
   }
 
   const blob = await donePromise;
+  stream.getTracks().forEach((tr) => tr.stop());
+  if (isRealVid && videoEl) {
+    if (wasPaused) videoEl.pause();
+    try {
+      videoEl.currentTime = prevTime;
+    } catch {
+      // ignore
+    }
+  }
+
+  if (!blob || blob.size < 128) {
+    throw new Error('EMPTY_MEDIARECORDER_BLOB');
+  }
+
   return {
     blob,
     ext: actualExt,
@@ -813,5 +841,26 @@ export async function exportStudioVideo(params: ExportVideoParams): Promise<Expo
     }
   }
 
-  return await exportWithMediaRecorder(params, dims, range, fps, bitrate);
+  try {
+    return await exportWithMediaRecorder(params, dims, range, fps, bitrate);
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    // If native MP4 MediaRecorder failed or produced an empty file on this device,
+    // automatically fall back to offline HD WebM so the download always succeeds.
+    if (params.preferMp4) {
+      if (isWebCodecsSupported()) {
+        return await exportWithWebCodecs(params, dims, range, fps, bitrate);
+      }
+      return await exportWithMediaRecorder(
+        { ...params, preferMp4: false },
+        dims,
+        range,
+        fps,
+        bitrate
+      );
+    }
+    throw err;
+  }
 }
