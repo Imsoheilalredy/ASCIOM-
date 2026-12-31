@@ -40,6 +40,7 @@ import {
   type RenderContextScratch,
 } from './engine/renderPipeline';
 import { serializeVectorSVG } from './engine/svgSerializer';
+import { exportStudioVideo } from './engine/videoExporter';
 import type {
   CustomPreset,
   EngineId,
@@ -183,6 +184,7 @@ export default function App() {
   const [isExporting, setIsExporting] = useState<boolean>(false);
   const [exportProgress, setExportProgress] = useState<number>(0);
   const [exportMessage, setExportMessage] = useState<string>('');
+  const exportAbortRef = useRef<AbortController | null>(null);
   const [toast, setToast] = useState<ToastNotice | null>(null);
 
   const recorderSupport = useRef(detectRecorderSupport()).current;
@@ -615,7 +617,18 @@ export default function App() {
         setStudioMediaVersion((v) => v + 1);
         setIsProcessing(false);
         setActiveEnv('studio');
-        updateState((prev) => ({ ...prev, activeEngine: 'video' }), true);
+        updateState(
+          (prev) => ({
+            ...prev,
+            activeEngine: 'video',
+            exportCfg: {
+              ...prev.exportCfg,
+              videoRangeMode: 'full',
+              duration: dur > 0.2 ? Number(dur.toFixed(1)) : prev.exportCfg.duration,
+            },
+          }),
+          true
+        );
         showToast('success', `Loaded video "${file.name}" (${dur.toFixed(1)}s)`);
       };
 
@@ -1594,80 +1607,54 @@ export default function App() {
       }
 
       if (cfg.format === 'webm' || cfg.format === 'mp4') {
-        const outCanvas = outputCanvasRef.current;
-        if (!outCanvas || typeof MediaRecorder === 'undefined' || !outCanvas.captureStream) {
-          throw new Error('Video recording is not supported in this browser.');
-        }
+        const controller = new AbortController();
+        exportAbortRef.current = controller;
 
         const preferMp4 = cfg.format === 'mp4' && recorderSupport.mp4;
-        const mimeCandidates = preferMp4
-          ? ['video/mp4;codecs=avc1', 'video/mp4']
-          : ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
-        const chosenMime = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
-        const actualExt = chosenMime.includes('mp4') ? 'mp4' : 'webm';
-
-        const fps = clamp(cfg.fps, 10, 30);
-        const stream = outCanvas.captureStream(fps);
-        const chunks: BlobPart[] = [];
-        const recorder = chosenMime
-          ? new MediaRecorder(stream, { mimeType: chosenMime, videoBitsPerSecond: 4_500_000 })
-          : new MediaRecorder(stream);
-
-        recorder.ondataavailable = (ev) => {
-          if (ev.data && ev.data.size > 0) chunks.push(ev.data);
-        };
-
-        const donePromise = new Promise<Blob>((resolve) => {
-          recorder.onstop = () => {
-            resolve(new Blob(chunks, { type: chosenMime || 'video/webm' }));
-          };
+        const result = await exportStudioVideo({
+          cfg,
+          media: mediaRef.current,
+          state: stateRef.current,
+          srcCanvas,
+          maskCanvas,
+          hasCustomMask: hasCustomMaskRef.current,
+          videoEl: videoElRef.current,
+          isDemoVideo: isDemoVideoRef.current,
+          videoDuration,
+          trimIn,
+          trimOut,
+          preferMp4,
+          signal: controller.signal,
+          onProgress: (pct, msg) => {
+            setExportProgress(pct);
+            setExportMessage(msg);
+          },
         });
 
-        const totalMs = Math.max(1000, Math.round(cfg.duration * 1000));
-        recorder.start(200);
-
-        const startedAt = performance.now();
-        let phase = 0;
-        const vid = videoElRef.current;
-        const wasPlaying = isPlayingRef.current;
-        if (mediaRef.current.type === 'video' && !isDemoVideoRef.current && vid) {
-          vid.currentTime = trimIn;
-          await vid.play().catch(() => {});
-        }
-
-        while (performance.now() - startedAt < totalMs) {
-          const elapsed = performance.now() - startedAt;
-          phase += 0.25;
-          if (isDemoVideoRef.current) {
-            const sctx = srcCanvas.getContext('2d')!;
-            drawDemoMotionFrame(sctx, srcCanvas.width, srcCanvas.height, elapsed / 1000);
-          } else if (mediaRef.current.type === 'video' && vid && vid.readyState >= 2) {
-            const sctx = srcCanvas.getContext('2d')!;
-            sctx.drawImage(vid, 0, 0, srcCanvas.width, srcCanvas.height);
-          }
-          renderFrameNow(phase);
-          setExportProgress(Math.min(96, Math.round((elapsed / totalMs) * 95)));
-          setExportMessage(
-            `Recording ${actualExt.toUpperCase()} (${(elapsed / 1000).toFixed(1)}s / ${cfg.duration.toFixed(1)}s)…`
-          );
-          await new Promise((r) => setTimeout(r, Math.round(1000 / fps)));
-        }
-
-        recorder.stop();
-        if (vid && !wasPlaying) vid.pause();
-        const videoBlob = await donePromise;
-        downloadBlob(videoBlob, `${safeName}.${actualExt}`);
+        downloadBlob(result.blob, `${safeName}.${result.ext}`);
         setExportProgress(100);
-        setExportMessage(`Downloaded ${safeName}.${actualExt}`);
-        setExportStatusText(`Exported ${safeName}.${actualExt}`);
-        showToast('success', `Exported ${safeName}.${actualExt}`);
+        setExportMessage(
+          `Downloaded ${safeName}.${result.ext} (${result.width}×${result.height}, ${result.fps}fps, ${result.duration.toFixed(1)}s)`
+        );
+        setExportStatusText(`Exported ${safeName}.${result.ext}`);
+        showToast(
+          'success',
+          `Exported ${safeName}.${result.ext} (${result.width}×${result.height} @ ${result.fps}fps)`
+        );
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Export failed.';
-      setExportMessage(msg);
-      setExportStatusText('');
-      showToast('error', msg);
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setExportMessage('Export cancelled.');
+        setExportStatusText('');
+        showToast('info', 'Video export cancelled.');
+      } else {
+        const msg = err instanceof Error ? err.message : 'Export failed.';
+        setExportMessage(msg);
+        setExportStatusText('');
+        showToast('error', msg);
+      }
     } finally {
+      exportAbortRef.current = null;
       setIsExporting(false);
     }
   }, [
@@ -1675,11 +1662,15 @@ export default function App() {
     ensureOffscreenCanvases,
     isExporting,
     recorderSupport.mp4,
-    renderFrameNow,
     showToast,
     trimIn,
     trimOut,
+    videoDuration,
   ]);
+
+  const handleCancelExport = useCallback(() => {
+    exportAbortRef.current?.abort();
+  }, []);
 
   // Drag & Drop handlers on whole workspace
   const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
@@ -2056,6 +2047,9 @@ export default function App() {
         open={exportModalOpen}
         config={state.exportCfg}
         media={media}
+        videoDuration={videoDuration}
+        trimIn={trimIn}
+        trimOut={trimOut}
         isExporting={isExporting}
         exportProgress={exportProgress}
         exportMessage={exportMessage}
@@ -2069,6 +2063,7 @@ export default function App() {
         }
         onClose={() => setExportModalOpen(false)}
         onRunExport={handleRunExport}
+        onCancelExport={handleCancelExport}
       />
 
       {/* SAVE CUSTOM PRESET MODAL */}
