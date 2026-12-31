@@ -22,6 +22,7 @@ import type {
   ChromaticColorMode,
   ComposeMode,
   CrtPhosphor,
+  CustomCharMode,
   CustomPreset,
   HalftoneStyle,
   LuminousStyle,
@@ -50,6 +51,66 @@ export interface PropertiesInspectorProps {
   onLoadDemoMotion: () => void;
   className?: string;
 }
+
+interface CustomCharsControlProps {
+  value: string;
+  mode: CustomCharMode;
+  compact?: boolean;
+  onChangeChars: (val: string) => void;
+  onChangeMode: (mode: CustomCharMode) => void;
+  onCommit: () => void;
+}
+
+const CustomCharsControl: React.FC<CustomCharsControlProps> = ({
+  value,
+  mode,
+  compact = false,
+  onChangeChars,
+  onChangeMode,
+  onCommit,
+}) => (
+  <div className="space-y-1.5 rounded-lg bg-white/[0.03] border border-white/[0.08] p-2">
+    <div className="flex items-center justify-between gap-2">
+      <label className="text-[11px] font-medium text-slate-300">
+        {mode === 'phrase' ? 'Custom Text / Phrase' : 'Custom Ramp (Dark → Bright)'}
+      </label>
+      <div className="flex items-center gap-1">
+        {(
+          [
+            { id: 'phrase', label: 'Text Flow' },
+            { id: 'ramp', label: 'Ramp' },
+          ] as { id: CustomCharMode; label: string }[]
+        ).map((opt) => (
+          <button
+            key={opt.id}
+            type="button"
+            onClick={() => onChangeMode(opt.id)}
+            className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors cursor-pointer ${
+              mode === opt.id
+                ? 'bg-[#6EA8FE]/25 text-white border border-[#6EA8FE]/55'
+                : 'bg-white/[0.04] text-slate-400 border border-white/[0.08] hover:text-slate-200'
+            }`}
+          >
+            {opt.label}
+          </button>
+        ))}
+      </div>
+    </div>
+    <input
+      type="text"
+      value={value}
+      placeholder={mode === 'phrase' ? 'Type any word or sentence…' : ' .:-=+*#%@'}
+      onChange={(e) => onChangeChars(e.target.value)}
+      onBlur={onCommit}
+      className={`w-full ${compact ? 'h-7 text-[11.5px]' : 'h-8 text-[12px]'} px-2.5 rounded-md bg-white/[0.05] border border-white/[0.12] font-mono-code text-white placeholder:text-slate-500 focus:border-[#6EA8FE]/65 focus:outline-none`}
+    />
+    <p className="text-[10px] text-slate-400 leading-snug">
+      {mode === 'phrase'
+        ? 'Repeats your exact words & symbols across the image.'
+        : 'Maps your characters from dark tones to bright highlights.'}
+    </p>
+  </div>
+);
 
 const CHAR_LIB_ENTRIES = Object.entries(CHAR_LIBRARIES) as [CharLibraryKey, { label: string }][];
 
@@ -272,16 +333,13 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
                 onChange={(v) => patchEngine('classic', { library: v as CharLibraryKey }, true)}
               />
               {state.classic.library === 'custom' && (
-                <div className="space-y-1">
-                  <label className="block text-[11.5px] text-slate-300">Custom Ramp</label>
-                  <input
-                    type="text"
-                    value={state.classic.customChars}
-                    onChange={(e) => patchEngine('classic', { customChars: e.target.value }, false)}
-                    onBlur={onCommitHistory}
-                    className="w-full h-8 px-2.5 rounded-lg bg-white/[0.05] border border-white/[0.1] font-mono-code text-[12px] text-white focus:border-[#6EA8FE]/65 focus:outline-none"
-                  />
-                </div>
+                <CustomCharsControl
+                  value={state.classic.customChars}
+                  mode={state.classic.customMode ?? 'phrase'}
+                  onChangeChars={(val) => patchEngine('classic', { customChars: val }, false)}
+                  onChangeMode={(mode) => patchEngine('classic', { customMode: mode }, true)}
+                  onCommit={onCommitHistory}
+                />
               )}
               <SliderControl
                 label="Cell Size"
@@ -536,6 +594,17 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
                         />
                       </div>
 
+                      {layer.library === 'custom' && (
+                        <CustomCharsControl
+                          compact
+                          value={layer.customChars ?? state.classic.customChars}
+                          mode={layer.customMode ?? state.classic.customMode ?? 'phrase'}
+                          onChangeChars={(val) => updateLayer(layer.id, { customChars: val }, false)}
+                          onChangeMode={(mode) => updateLayer(layer.id, { customMode: mode }, true)}
+                          onCommit={onCommitHistory}
+                        />
+                      )}
+
                       <SliderControl
                         label="Opacity"
                         value={layer.opacity}
@@ -641,6 +710,15 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
                 options={CHAR_LIB_ENTRIES.map(([k, v]) => ({ value: k, label: v.label }))}
                 onChange={(v) => patchEngine('chromatic', { library: v as CharLibraryKey }, true)}
               />
+              {state.chromatic.library === 'custom' && (
+                <CustomCharsControl
+                  value={state.chromatic.customChars ?? state.classic.customChars}
+                  mode={state.chromatic.customMode ?? state.classic.customMode ?? 'phrase'}
+                  onChangeChars={(val) => patchEngine('chromatic', { customChars: val }, false)}
+                  onChangeMode={(mode) => patchEngine('chromatic', { customMode: mode }, true)}
+                  onCommit={onCommitHistory}
+                />
+              )}
               <SliderControl
                 label="Cell Size"
                 value={state.chromatic.cellSize}
@@ -894,6 +972,15 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
                 options={CHAR_LIB_ENTRIES.map(([k, v]) => ({ value: k, label: v.label }))}
                 onChange={(v) => patchEngine('luminous', { library: v as CharLibraryKey }, true)}
               />
+              {state.luminous.library === 'custom' && (
+                <CustomCharsControl
+                  value={state.luminous.customChars ?? state.classic.customChars}
+                  mode={state.luminous.customMode ?? state.classic.customMode ?? 'phrase'}
+                  onChangeChars={(val) => patchEngine('luminous', { customChars: val }, false)}
+                  onChangeMode={(mode) => patchEngine('luminous', { customMode: mode }, true)}
+                  onCommit={onCommitHistory}
+                />
+              )}
               <SliderControl
                 label="Filament Brightness"
                 value={state.luminous.charBrightness}
