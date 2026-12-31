@@ -27,6 +27,7 @@ import type {
   HalftoneStyle,
   LuminousStyle,
   MaskTool,
+  StillMotionMode,
   StudioState,
 } from '../engine/types';
 import { getEngineMetaById } from '../studio/engineFamilies';
@@ -1780,6 +1781,118 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
             </AdvancedTier>
           </div>
         )}
+
+        {/* STILL IMAGE MOTION FX (Shimmer / Wave / Typewriter) */}
+        {['classic', 'layered', 'chromatic', 'luminous', 'crt', 'compose'].includes(
+          state.activeEngine
+        ) && (() => {
+          const sm = state.stillMotion ?? {
+            mode: 'none' as StillMotionMode,
+            speed: 1,
+            intensity: 0.65,
+            previewPlaying: true,
+          };
+          const updateStillMotion = (
+            patch: Partial<typeof sm>,
+            commit = false
+          ) => {
+            onUpdateState(
+              (prev) => ({
+                ...prev,
+                stillMotion: {
+                  mode: prev.stillMotion?.mode ?? 'none',
+                  speed: prev.stillMotion?.speed ?? 1,
+                  intensity: prev.stillMotion?.intensity ?? 0.65,
+                  previewPlaying: prev.stillMotion?.previewPlaying ?? true,
+                  ...patch,
+                },
+              }),
+              commit
+            );
+          };
+
+          return (
+            <div className="pt-3 border-t border-white/[0.07] space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[12px] font-semibold text-slate-200 flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 text-[#7DB8FF]" />
+                  <span>Still Motion FX</span>
+                </span>
+                {sm.mode !== 'none' && (
+                  <button
+                    type="button"
+                    onClick={() => updateStillMotion({ previewPlaying: !sm.previewPlaying }, false)}
+                    className={`h-6 px-2 rounded-md text-[10.5px] font-medium border transition-colors cursor-pointer ${
+                      sm.previewPlaying
+                        ? 'bg-emerald-500/18 border-emerald-400/40 text-emerald-200'
+                        : 'bg-white/[0.04] border-white/[0.1] text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {sm.previewPlaying ? 'Live' : 'Paused'}
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-4 gap-1">
+                {(
+                  [
+                    { id: 'none', label: 'Off' },
+                    { id: 'glyph_shimmer', label: 'Shimmer' },
+                    { id: 'wave', label: 'Wave' },
+                    { id: 'typewriter', label: 'Type' },
+                  ] as { id: StillMotionMode; label: string }[]
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() =>
+                      updateStillMotion(
+                        { mode: opt.id, previewPlaying: opt.id !== 'none' ? true : sm.previewPlaying },
+                        true
+                      )
+                    }
+                    className={`h-7 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
+                      sm.mode === opt.id
+                        ? 'bg-[#6EA8FE]/22 border-[#6EA8FE]/55 text-white'
+                        : 'bg-white/[0.03] border-white/[0.08] text-slate-400 hover:text-white hover:bg-white/[0.07]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+
+              {sm.mode !== 'none' && (
+                <div className="space-y-2.5 pt-0.5">
+                  <SliderControl
+                    label="Motion Speed"
+                    value={sm.speed}
+                    min={0.25}
+                    max={3.0}
+                    step={0.05}
+                    suffix="×"
+                    onChange={(v) => updateStillMotion({ speed: v })}
+                    onCommit={onCommitHistory}
+                  />
+                  {sm.mode !== 'typewriter' && (
+                    <SliderControl
+                      label="Motion Intensity"
+                      value={sm.intensity}
+                      min={0.1}
+                      max={1.0}
+                      step={0.05}
+                      onChange={(v) => updateStillMotion({ intensity: v })}
+                      onCommit={onCommitHistory}
+                    />
+                  )}
+                  <p className="text-[10.5px] text-slate-400 leading-snug">
+                    Animates still images live. Export as WebM, MP4, or GIF to save the animation.
+                  </p>
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* OPTIONAL CRT POST-PROCESS CHAIN */}
         {showCrtChainToggle && (
