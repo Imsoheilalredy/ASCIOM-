@@ -95,14 +95,19 @@ function loadSavedCustomPresets(): CustomPreset[] {
 }
 
 function downloadBlob(blob: Blob, filename: string) {
+  if (!blob || blob.size === 0) {
+    throw new Error(`Export produced an empty file (${filename}).`);
+  }
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
   a.download = filename;
+  a.rel = 'noopener';
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 1500);
+  // Mobile Chrome DownloadManager reads blob URLs asynchronously; keep alive for 60s
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
 function detectRecorderSupport(): { mp4: boolean; webm: boolean } {
