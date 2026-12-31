@@ -207,6 +207,7 @@ export default function App() {
   const scratchRef = useRef<RenderContextScratch | null>(null);
   const videoElRef = useRef<HTMLVideoElement | null>(null);
   const videoObjectUrlRef = useRef<string | null>(null);
+  const videoFileRef = useRef<File | null>(null);
   const hasCustomMaskRef = useRef<boolean>(false);
   const lastAsciiTextRef = useRef<string>('');
   const dragCounterRef = useRef<number>(0);
@@ -392,6 +393,51 @@ export default function App() {
     [drawMaskOverlay, ensureOffscreenCanvases]
   );
 
+  // Live preview loop for Still Image Motion FX (Shimmer / Wave / Typewriter)
+  const stillMotionMode = state.stillMotion?.mode ?? 'none';
+  const stillMotionSpeed = state.stillMotion?.speed ?? 1;
+  const stillMotionPlaying = state.stillMotion?.previewPlaying ?? true;
+
+  useEffect(() => {
+    if (
+      !media.loaded ||
+      media.type !== 'image' ||
+      stillMotionMode === 'none' ||
+      !stillMotionPlaying ||
+      isExporting ||
+      activeEnv !== 'studio'
+    ) {
+      return;
+    }
+    let rafId = 0;
+    let lastTick = performance.now();
+    let lastDraw = 0;
+    if (demoTimeRef.current <= 0) {
+      demoTimeRef.current = 0.05;
+    }
+    const step = (now: number) => {
+      const dt = Math.min(0.1, (now - lastTick) / 1000);
+      lastTick = now;
+      demoTimeRef.current += dt * stillMotionSpeed;
+      if (now - lastDraw >= 45) {
+        lastDraw = now;
+        renderFrameNow(demoTimeRef.current * 4);
+      }
+      rafId = window.requestAnimationFrame(step);
+    };
+    rafId = window.requestAnimationFrame(step);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [
+    activeEnv,
+    isExporting,
+    media.loaded,
+    media.type,
+    renderFrameNow,
+    stillMotionMode,
+    stillMotionPlaying,
+    stillMotionSpeed,
+  ]);
+
   // On-demand render whenever state, media, or returning to Studio changes (zero idle RAF loop)
   useEffect(() => {
     if (!media.loaded || activeEnv !== 'studio') return;
@@ -544,6 +590,7 @@ export default function App() {
       }
     ) => {
       stopPlayback();
+      videoFileRef.current = null;
       setIsDemoVideo(false);
       setIsProcessing(true);
 
@@ -622,6 +669,7 @@ export default function App() {
       }
       const url = URL.createObjectURL(file);
       videoObjectUrlRef.current = url;
+      videoFileRef.current = file;
 
       const vid = document.createElement('video');
       vid.src = url;
@@ -1912,7 +1960,7 @@ export default function App() {
             collectVector: false,
             forceTransparent: false,
             scaleFactor: ratio,
-            animatedPhase: f * 0.45,
+            animatedPhase: (f / gifFps) * (stateRef.current.stillMotion?.speed ?? 1) * 4,
           });
           frames.push(gifCtx.getImageData(0, 0, gw, gh));
           setExportProgress(10 + Math.round(((f + 1) / totalFrames) * 75));
@@ -1944,6 +1992,8 @@ export default function App() {
           maskCanvas,
           hasCustomMask: hasCustomMaskRef.current,
           videoEl: videoElRef.current,
+          videoFile: videoFileRef.current,
+          videoUrl: videoObjectUrlRef.current,
           isDemoVideo: isDemoVideoRef.current,
           videoDuration,
           trimIn,
