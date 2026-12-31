@@ -1,13 +1,18 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, Info, Sliders, Sparkles, X } from 'lucide-react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Compass,
+  FolderOpen,
+  Info,
+  Layers,
+  Sliders,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import { SAMPLE_PORTRAIT_DATA_URI } from './assets/asciomAssets';
-import { BottomBar } from './components/BottomBar';
-import { CentralPreview } from './components/CentralPreview';
 import { ExportModal } from './components/ExportModal';
-import { LeftEnginePanel } from './components/LeftEnginePanel';
 import { PresetModal } from './components/PresetModal';
-import { RightSettingsPanel } from './components/RightSettingsPanel';
-import { TopBar } from './components/TopBar';
 import {
   clamp,
   computeFitCanvasDimensions,
@@ -22,7 +27,6 @@ import {
   BUILTIN_PRESETS,
   createDefaultStudioState,
   drawDemoMotionFrame,
-  ENGINE_CATALOG,
   generateProceduralSampleDataUrl,
 } from './engine/defaults';
 import { encodeAnimatedGIF } from './engine/gifEncoder';
@@ -45,8 +49,32 @@ import type {
   StudioState,
   ViewMode,
 } from './engine/types';
+import { ExploreGallery } from './explore/ExploreGallery';
+import { ProjectLibrary } from './projects/ProjectLibrary';
+import { getEngineMetaById } from './studio/engineFamilies';
+import { EXPLORE_PRESETS, type ExplorePresetDef } from './studio/exploreCatalog';
+import {
+  buildDuplicateProjectName,
+  parseProjectBackup,
+  sanitizeProjectName,
+  serializeProjectBackup,
+  sortProjectsByRecent,
+  type SavedProject,
+} from './studio/projectLogic';
+import {
+  captureCanvasThumbnail,
+  deleteSavedProject,
+  listSavedProjects,
+  upsertSavedProject,
+} from './studio/projectStorage';
+import { BottomStatusBar } from './workspace/BottomStatusBar';
+import { EngineNavigator } from './workspace/EngineNavigator';
+import { PreviewWorkspace, type StageBackdrop } from './workspace/PreviewWorkspace';
+import { PropertiesInspector } from './workspace/PropertiesInspector';
+import { WorkspaceToolbar, type WorkspaceEnv } from './workspace/WorkspaceToolbar';
 
 const CUSTOM_PRESETS_STORAGE_KEY = 'asciom_studio_custom_presets_v1';
+const BACKDROP_ORDER: StageBackdrop[] = ['void', 'graphite', 'paper', 'checker'];
 
 interface ToastNotice {
   id: number;
@@ -100,6 +128,17 @@ export default function App() {
     createHistory(initialStateRef.current, 60)
   );
 
+  // Connected Hybrid Studio environments
+  const [activeEnv, setActiveEnv] = useState<WorkspaceEnv>('studio');
+  const [drawerTab, setDrawerTab] = useState<'engines' | 'properties'>('properties');
+  const [backdrop, setBackdrop] = useState<StageBackdrop>('void');
+
+  // Local Project Management state
+  const [savedProjects, setSavedProjects] = useState<SavedProject[]>([]);
+  const [currentProjectId, setCurrentProjectId] = useState<string | null>(null);
+  const [projectName, setProjectName] = useState<string>('Untitled Study');
+  const [isProjectDirty, setIsProjectDirty] = useState<boolean>(false);
+
   const [media, setMedia] = useState<MediaInfo>({
     loaded: false,
     type: 'image',
@@ -111,15 +150,17 @@ export default function App() {
   });
   const mediaRef = useRef<MediaInfo>(media);
   mediaRef.current = media;
+  const [studioMediaVersion, setStudioMediaVersion] = useState<number>(0);
 
   const [metrics, setMetrics] = useState<GridMetrics>({ cols: 0, rows: 0, renderMs: 0 });
-  const [statusText, setStatusText] = useState<string>('Ready — Import an image or video to begin');
+  const [statusText, setStatusText] = useState<string>('Ready');
+  const [exportStatusText, setExportStatusText] = useState<string>('');
+  const [isProcessing, setIsProcessing] = useState<boolean>(false);
   const [zoom, setZoom] = useState<number>(1);
   const [isFitZoom, setIsFitZoom] = useState<boolean>(true);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
-  const [mobileTab, setMobileTab] = useState<'engines' | 'settings'>('settings');
 
   // Video playback state
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
@@ -181,10 +222,21 @@ export default function App() {
     points: [],
   });
 
+  // Load saved projects from IndexedDB on startup
+  useEffect(() => {
+    let active = true;
+    listSavedProjects().then((list) => {
+      if (active) setSavedProjects(list);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const showToast = useCallback((kind: ToastNotice['kind'], message: string) => {
     setToast({ id: Date.now(), kind, message });
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 4400);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 4200);
   }, []);
 
   const ensureOffscreenCanvases = useCallback(() => {
@@ -225,10 +277,10 @@ export default function App() {
     const od = out.data;
     for (let i = 0; i < md.length; i += 4) {
       if (md[i] > 128) {
-        od[i] = 94;
-        od[i + 1] = 162;
-        od[i + 2] = 255;
-        od[i + 3] = 52;
+        od[i] = 110;
+        od[i + 1] = 168;
+        od[i + 2] = 254;
+        od[i + 3] = 54;
       }
     }
     octx.putImageData(out, 0, 0);
@@ -284,10 +336,7 @@ export default function App() {
 
       lastAsciiTextRef.current = res.asciiText;
       setMetrics({ cols: res.cols, rows: res.rows, renderMs: res.renderMs });
-
-      const engName =
-        ENGINE_CATALOG.find((e) => e.id === curState.activeEngine)?.name ?? 'ASCIOM';
-      setStatusText(`${engName} • ${res.renderMs}ms`);
+      setStatusText(`Rendered in ${res.renderMs}ms`);
 
       if (curState.activeEngine === 'compose' && curState.compose.showMaskOverlay) {
         drawMaskOverlay();
@@ -296,18 +345,18 @@ export default function App() {
     [drawMaskOverlay, ensureOffscreenCanvases]
   );
 
-  // Trigger on-demand render whenever state or media changes (zero idle RAF loop!)
+  // On-demand render whenever state, media, or returning to Studio changes (zero idle RAF loop)
   useEffect(() => {
-    if (!media.loaded) return;
+    if (!media.loaded || activeEnv !== 'studio') return;
     const rafId = window.requestAnimationFrame(() => {
       renderFrameNow(demoTimeRef.current);
     });
     return () => window.cancelAnimationFrame(rafId);
-  }, [state, media, renderFrameNow]);
+  }, [state, media, activeEnv, renderFrameNow]);
 
-  // Continuous playback loop ONLY when video or demo motion is actively playing
+  // Continuous playback loop ONLY when video or demo motion is actively playing in Studio
   useEffect(() => {
-    if (!isPlaying || !media.loaded) return;
+    if (!isPlaying || !media.loaded || activeEnv !== 'studio') return;
     let rafId = 0;
     let lastDrawTs = 0;
 
@@ -343,7 +392,7 @@ export default function App() {
 
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
-  }, [isPlaying, media.loaded, trimIn, trimOut, ensureOffscreenCanvases, renderFrameNow]);
+  }, [isPlaying, media.loaded, activeEnv, trimIn, trimOut, ensureOffscreenCanvases, renderFrameNow]);
 
   // State updater with clean history tracking
   const updateState = useCallback(
@@ -356,6 +405,7 @@ export default function App() {
         return next;
       });
       setSelectedPresetId('');
+      setIsProjectDirty(true);
     },
     []
   );
@@ -369,6 +419,7 @@ export default function App() {
       const { history: nextHistory, state: restored } = undoHistory(prev);
       if (restored) {
         setState(restored);
+        setIsProjectDirty(true);
         setStatusText('Undid last change');
       }
       return nextHistory;
@@ -380,6 +431,7 @@ export default function App() {
       const { history: nextHistory, state: restored } = redoHistory(prev);
       if (restored) {
         setState(restored);
+        setIsProjectDirty(true);
         setStatusText('Redid change');
       }
       return nextHistory;
@@ -397,19 +449,8 @@ export default function App() {
       }),
       true
     );
-    showToast('info', 'Reset active engine to default settings');
+    showToast('info', `Reset ${getEngineMetaById(eng).engine.name} to defaults`);
   }, [updateState, showToast]);
-
-  const handleResetAll = useCallback(() => {
-    const defaults = createDefaultStudioState();
-    setState(defaults);
-    setHistory((h) => pushHistoryState(h, defaults));
-    setSelectedPresetId('');
-    setZoom(1);
-    setIsFitZoom(true);
-    setPan({ x: 0, y: 0 });
-    showToast('info', 'Workspace settings reset to defaults');
-  }, [showToast]);
 
   const stopPlayback = useCallback(() => {
     setIsPlaying(false);
@@ -418,28 +459,40 @@ export default function App() {
     }
   }, []);
 
-  const resetMaskForDimensions = useCallback((w: number, h: number) => {
-    ensureOffscreenCanvases();
-    const maskCanvas = maskCanvasRef.current!;
-    maskCanvas.width = w;
-    maskCanvas.height = h;
-    const mctx = maskCanvas.getContext('2d')!;
-    mctx.fillStyle = '#ffffff';
-    mctx.fillRect(0, 0, w, h);
-    hasCustomMaskRef.current = false;
-    if (overlayCanvasRef.current) {
-      overlayCanvasRef.current.width = w;
-      overlayCanvasRef.current.height = h;
-      const octx = overlayCanvasRef.current.getContext('2d');
-      octx?.clearRect(0, 0, w, h);
-    }
-  }, [ensureOffscreenCanvases]);
+  const resetMaskForDimensions = useCallback(
+    (w: number, h: number) => {
+      ensureOffscreenCanvases();
+      const maskCanvas = maskCanvasRef.current!;
+      maskCanvas.width = w;
+      maskCanvas.height = h;
+      const mctx = maskCanvas.getContext('2d')!;
+      mctx.fillStyle = '#ffffff';
+      mctx.fillRect(0, 0, w, h);
+      hasCustomMaskRef.current = false;
+      if (overlayCanvasRef.current) {
+        overlayCanvasRef.current.width = w;
+        overlayCanvasRef.current.height = h;
+        const octx = overlayCanvasRef.current.getContext('2d');
+        octx?.clearRect(0, 0, w, h);
+      }
+    },
+    [ensureOffscreenCanvases]
+  );
 
   // Load Image from Data URL or Object URL
   const loadImageFromSource = useCallback(
-    (srcUrl: string, displayName: string, fileSizeBytes?: number, revokeAfter = false) => {
+    (
+      srcUrl: string,
+      displayName: string,
+      options?: {
+        fileSizeBytes?: number;
+        revokeAfter?: boolean;
+        preserveProjectIdentity?: boolean;
+      }
+    ) => {
       stopPlayback();
       setIsDemoVideo(false);
+      setIsProcessing(true);
 
       const img = new Image();
       img.onload = () => {
@@ -468,14 +521,25 @@ export default function App() {
           naturalHeight: natH,
           canvasWidth: fitted.width,
           canvasHeight: fitted.height,
-          fileSizeBytes,
+          fileSizeBytes: options?.fileSizeBytes,
         });
+        setStudioMediaVersion((v) => v + 1);
+        setIsProcessing(false);
         setStatusText(`Loaded ${displayName}`);
-        if (revokeAfter) URL.revokeObjectURL(srcUrl);
+
+        if (!options?.preserveProjectIdentity) {
+          setIsProjectDirty(true);
+          if (!currentProjectId && projectName === 'Untitled Study') {
+            const base = displayName.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
+            if (base) setProjectName(sanitizeProjectName(base));
+          }
+        }
+        if (options?.revokeAfter) URL.revokeObjectURL(srcUrl);
       };
 
       img.onerror = () => {
-        if (revokeAfter) URL.revokeObjectURL(srcUrl);
+        setIsProcessing(false);
+        if (options?.revokeAfter) URL.revokeObjectURL(srcUrl);
         showToast(
           'error',
           `Could not decode "${displayName}". Please ensure the file is a valid PNG, JPG, WebP, GIF, or SVG image.`
@@ -483,7 +547,14 @@ export default function App() {
       };
       img.src = srcUrl;
     },
-    [ensureOffscreenCanvases, resetMaskForDimensions, showToast, stopPlayback]
+    [
+      currentProjectId,
+      ensureOffscreenCanvases,
+      projectName,
+      resetMaskForDimensions,
+      showToast,
+      stopPlayback,
+    ]
   );
 
   // Load real Video File
@@ -491,6 +562,7 @@ export default function App() {
     (file: File) => {
       stopPlayback();
       setIsDemoVideo(false);
+      setIsProcessing(true);
 
       if (videoObjectUrlRef.current) {
         URL.revokeObjectURL(videoObjectUrlRef.current);
@@ -540,11 +612,15 @@ export default function App() {
           canvasHeight: fitted.height,
           fileSizeBytes: file.size,
         });
+        setStudioMediaVersion((v) => v + 1);
+        setIsProcessing(false);
+        setActiveEnv('studio');
         updateState((prev) => ({ ...prev, activeEngine: 'video' }), true);
         showToast('success', `Loaded video "${file.name}" (${dur.toFixed(1)}s)`);
       };
 
       vid.onerror = () => {
+        setIsProcessing(false);
         showToast(
           'error',
           `Could not decode video "${file.name}". Try an MP4 (H.264) or WebM video file.`
@@ -566,12 +642,13 @@ export default function App() {
         showToast('info', check.warning);
       }
 
+      setActiveEnv('studio');
+
       if (check.kind === 'video') {
         loadVideoFile(file);
         return;
       }
 
-      // Image (including SVG)
       const isSvg = file.type === 'image/svg+xml' || file.name.toLowerCase().endsWith('.svg');
       if (isSvg) {
         const reader = new FileReader();
@@ -579,14 +656,14 @@ export default function App() {
           if (typeof reader.result === 'string') {
             const svgBlob = new Blob([reader.result], { type: 'image/svg+xml;charset=utf-8' });
             const url = URL.createObjectURL(svgBlob);
-            loadImageFromSource(url, file.name, file.size, true);
+            loadImageFromSource(url, file.name, { fileSizeBytes: file.size, revokeAfter: true });
           }
         };
         reader.onerror = () => showToast('error', `Failed to read SVG file "${file.name}".`);
         reader.readAsText(file);
       } else {
         const url = URL.createObjectURL(file);
-        loadImageFromSource(url, file.name, file.size, true);
+        loadImageFromSource(url, file.name, { fileSizeBytes: file.size, revokeAfter: true });
       }
     },
     [loadImageFromSource, loadVideoFile, showToast]
@@ -595,6 +672,8 @@ export default function App() {
   // Load Built-in Studio Samples
   const handleLoadSample = useCallback(
     (kind: 'portrait' | 'arch' | 'prism' | 'demo_video') => {
+      setActiveEnv('studio');
+
       if (kind === 'demo_video') {
         stopPlayback();
         ensureOffscreenCanvases();
@@ -625,9 +704,10 @@ export default function App() {
           canvasWidth: w,
           canvasHeight: h,
         });
+        setStudioMediaVersion((v) => v + 1);
         updateState((prev) => ({ ...prev, activeEngine: 'video' }), true);
         setIsPlaying(true);
-        showToast('info', 'Started Demo Motion Loop in ASCII Video engine');
+        showToast('info', 'Started Studio Motion Loop in ASCII Video');
         return;
       }
 
@@ -640,6 +720,312 @@ export default function App() {
       }
     },
     [ensureOffscreenCanvases, loadImageFromSource, resetMaskForDimensions, showToast, stopPlayback, updateState]
+  );
+
+  // === PROJECT MANAGEMENT HANDLERS (IndexedDB-backed) ===
+  const handleSaveProject = useCallback(async () => {
+    if (!mediaRef.current.loaded) {
+      showToast('info', 'Import an image or video in Studio before saving a project.');
+      return;
+    }
+    ensureOffscreenCanvases();
+    // Ensure output canvas has the latest rendered pixels
+    renderFrameNow(demoTimeRef.current);
+
+    const outCanvas = outputCanvasRef.current;
+    const srcCanvas = srcCanvasRef.current;
+    const thumbnailDataUrl = outCanvas ? captureCanvasThumbnail(outCanvas, 480, 0.86) : '';
+    const sourceImageDataUrl = srcCanvas ? captureCanvasThumbnail(srcCanvas, 1024, 0.9) : null;
+
+    const now = Date.now();
+    const existing = currentProjectId
+      ? savedProjects.find((p) => p.id === currentProjectId)
+      : undefined;
+
+    const project: SavedProject = {
+      id: existing ? existing.id : `proj_${now}_${Math.random().toString(36).slice(2, 6)}`,
+      name: sanitizeProjectName(projectName),
+      createdAt: existing ? existing.createdAt : now,
+      updatedAt: now,
+      engine: stateRef.current.activeEngine,
+      mediaName: mediaRef.current.name,
+      mediaType: mediaRef.current.type,
+      naturalWidth: mediaRef.current.naturalWidth,
+      naturalHeight: mediaRef.current.naturalHeight,
+      canvasWidth: mediaRef.current.canvasWidth,
+      canvasHeight: mediaRef.current.canvasHeight,
+      thumbnailDataUrl,
+      sourceImageDataUrl,
+      state: JSON.parse(JSON.stringify(stateRef.current)) as StudioState,
+    };
+
+    await upsertSavedProject(project);
+    setSavedProjects((prev) =>
+      sortProjectsByRecent([project, ...prev.filter((p) => p.id !== project.id)])
+    );
+    setCurrentProjectId(project.id);
+    setProjectName(project.name);
+    setIsProjectDirty(false);
+    showToast('success', `Saved "${project.name}" to Projects`);
+  }, [currentProjectId, ensureOffscreenCanvases, projectName, renderFrameNow, savedProjects, showToast]);
+
+  const handleOpenProject = useCallback(
+    (project: SavedProject) => {
+      stopPlayback();
+      const restored = JSON.parse(JSON.stringify(project.state)) as StudioState;
+      setState(restored);
+      setHistory(createHistory(restored, 60));
+      setCurrentProjectId(project.id);
+      setProjectName(project.name);
+      setIsProjectDirty(false);
+      setSelectedPresetId('');
+      setActiveEnv('studio');
+
+      const srcUrl = project.sourceImageDataUrl || SAMPLE_PORTRAIT_DATA_URI;
+      loadImageFromSource(srcUrl, project.mediaName || `${project.name}.png`, {
+        preserveProjectIdentity: true,
+      });
+      showToast('success', `Opened "${project.name}"`);
+    },
+    [loadImageFromSource, showToast, stopPlayback]
+  );
+
+  const handleNewBlankProject = useCallback(() => {
+    stopPlayback();
+    setIsDemoVideo(false);
+    const fresh = createDefaultStudioState();
+    setState(fresh);
+    setHistory(createHistory(fresh, 60));
+    setCurrentProjectId(null);
+    setProjectName('Untitled Study');
+    setIsProjectDirty(false);
+    setSelectedPresetId('');
+    setZoom(1);
+    setIsFitZoom(true);
+    setPan({ x: 0, y: 0 });
+    setMedia({
+      loaded: false,
+      type: 'image',
+      name: '',
+      naturalWidth: 0,
+      naturalHeight: 0,
+      canvasWidth: 800,
+      canvasHeight: 600,
+    });
+    setStatusText('Ready');
+    setExportStatusText('');
+    setActiveEnv('studio');
+    showToast('info', 'Started a new blank Studio project');
+  }, [showToast, stopPlayback]);
+
+  const handleRenameCurrentProject = useCallback(
+    async (rawName: string) => {
+      const clean = sanitizeProjectName(rawName);
+      setProjectName(clean);
+      if (currentProjectId) {
+        const existing = savedProjects.find((p) => p.id === currentProjectId);
+        if (existing) {
+          const updated: SavedProject = { ...existing, name: clean, updatedAt: Date.now() };
+          await upsertSavedProject(updated);
+          setSavedProjects((prev) =>
+            sortProjectsByRecent([updated, ...prev.filter((p) => p.id !== updated.id)])
+          );
+        }
+      }
+    },
+    [currentProjectId, savedProjects]
+  );
+
+  const handleRenameSavedProject = useCallback(
+    async (projectId: string, rawName: string) => {
+      const clean = sanitizeProjectName(rawName);
+      const existing = savedProjects.find((p) => p.id === projectId);
+      if (!existing) return;
+      const updated: SavedProject = { ...existing, name: clean, updatedAt: Date.now() };
+      await upsertSavedProject(updated);
+      setSavedProjects((prev) =>
+        sortProjectsByRecent([updated, ...prev.filter((p) => p.id !== projectId)])
+      );
+      if (currentProjectId === projectId) {
+        setProjectName(clean);
+      }
+      showToast('info', `Renamed project to "${clean}"`);
+    },
+    [currentProjectId, savedProjects, showToast]
+  );
+
+  const handleDuplicateProject = useCallback(
+    async (projectId: string) => {
+      const orig = savedProjects.find((p) => p.id === projectId);
+      if (!orig) return;
+      const now = Date.now();
+      const dupName = buildDuplicateProjectName(
+        orig.name,
+        savedProjects.map((p) => p.name)
+      );
+      const copy: SavedProject = {
+        ...JSON.parse(JSON.stringify(orig)),
+        id: `proj_${now}_${Math.random().toString(36).slice(2, 6)}`,
+        name: dupName,
+        createdAt: now,
+        updatedAt: now,
+      };
+      await upsertSavedProject(copy);
+      setSavedProjects((prev) => sortProjectsByRecent([copy, ...prev]));
+      showToast('success', `Duplicated "${orig.name}"`);
+    },
+    [savedProjects, showToast]
+  );
+
+  const handleDeleteProject = useCallback(
+    async (projectId: string) => {
+      const target = savedProjects.find((p) => p.id === projectId);
+      await deleteSavedProject(projectId);
+      setSavedProjects((prev) => prev.filter((p) => p.id !== projectId));
+      if (currentProjectId === projectId) {
+        setCurrentProjectId(null);
+        setIsProjectDirty(true);
+      }
+      if (target) {
+        showToast('info', `Deleted "${target.name}"`);
+      }
+    },
+    [currentProjectId, savedProjects, showToast]
+  );
+
+  const handleExportProjectJson = useCallback(
+    (project: SavedProject) => {
+      const json = serializeProjectBackup(project);
+      const safe = project.name.replace(/[^a-zA-Z0-9_-]/g, '_').toLowerCase() || 'asciom_project';
+      downloadBlob(new Blob([json], { type: 'application/json;charset=utf-8' }), `${safe}.asciom.json`);
+      showToast('success', `Downloaded backup for "${project.name}"`);
+    },
+    [showToast]
+  );
+
+  const handleImportProjectJson = useCallback(
+    (file: File) => {
+      const reader = new FileReader();
+      reader.onload = async () => {
+        if (typeof reader.result !== 'string') return;
+        const parsed = parseProjectBackup(reader.result);
+        if (!parsed) {
+          showToast('error', 'That file is not a valid ASCIOM project backup (.json).');
+          return;
+        }
+        const uniqueProject: SavedProject = {
+          ...parsed,
+          id: `proj_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          updatedAt: Date.now(),
+        };
+        await upsertSavedProject(uniqueProject);
+        setSavedProjects((prev) => sortProjectsByRecent([uniqueProject, ...prev]));
+        showToast('success', `Imported project "${uniqueProject.name}"`);
+      };
+      reader.onerror = () => showToast('error', `Could not read "${file.name}".`);
+      reader.readAsText(file);
+    },
+    [showToast]
+  );
+
+  // === EXPLORE & PRESET HANDLERS ===
+  const handleApplyExplorePreset = useCallback(
+    (preset: ExplorePresetDef) => {
+      setState((prev) => {
+        const next = preset.apply(prev);
+        setHistory((h) => pushHistoryState(h, next));
+        return next;
+      });
+      setSelectedPresetId(preset.id);
+      setIsProjectDirty(true);
+      setActiveEnv('studio');
+      setDrawerTab('properties');
+
+      if (!mediaRef.current.loaded) {
+        handleLoadSample(preset.sampleSubject);
+      }
+      showToast('success', `Applied "${preset.name}" (${preset.engineLabel})`);
+    },
+    [handleLoadSample, showToast]
+  );
+
+  const handleApplyPreset = useCallback(
+    (presetId: string) => {
+      const explorePreset = EXPLORE_PRESETS.find((p) => p.id === presetId);
+      if (explorePreset) {
+        setState((prev) => {
+          const next = explorePreset.apply(prev);
+          setHistory((h) => pushHistoryState(h, next));
+          return next;
+        });
+        setSelectedPresetId(presetId);
+        setIsProjectDirty(true);
+        showToast('info', `Applied preset "${explorePreset.name}"`);
+        return;
+      }
+      const builtin = BUILTIN_PRESETS.find((p) => p.id === presetId);
+      if (builtin) {
+        setState((prev) => {
+          const next = builtin.apply(prev);
+          setHistory((h) => pushHistoryState(h, next));
+          return next;
+        });
+        setSelectedPresetId(presetId);
+        setIsProjectDirty(true);
+        showToast('info', `Applied preset "${builtin.name}"`);
+        return;
+      }
+      const custom = customPresets.find((p) => p.id === presetId);
+      if (custom) {
+        const cloned = JSON.parse(JSON.stringify(custom.state)) as StudioState;
+        setState(cloned);
+        setHistory((h) => pushHistoryState(h, cloned));
+        setSelectedPresetId(presetId);
+        setIsProjectDirty(true);
+        showToast('info', `Applied saved preset "${custom.name}"`);
+      }
+    },
+    [customPresets, showToast]
+  );
+
+  const handleSavePreset = useCallback(
+    (name: string) => {
+      const newPreset: CustomPreset = {
+        id: `custom_${Date.now()}`,
+        name,
+        engine: stateRef.current.activeEngine,
+        state: JSON.parse(JSON.stringify(stateRef.current)),
+      };
+      setCustomPresets((prev) => {
+        const next = [...prev, newPreset];
+        try {
+          localStorage.setItem(CUSTOM_PRESETS_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // ignore storage quota errors
+        }
+        return next;
+      });
+      setSelectedPresetId(newPreset.id);
+      showToast('success', `Saved preset "${name}"`);
+    },
+    [showToast]
+  );
+
+  const handleDeleteCustomPreset = useCallback(
+    (presetId: string) => {
+      setCustomPresets((prev) => {
+        const next = prev.filter((p) => p.id !== presetId);
+        try {
+          localStorage.setItem(CUSTOM_PRESETS_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+      setSelectedPresetId('');
+      showToast('info', 'Deleted custom preset');
+    },
+    [showToast]
   );
 
   // Clipboard paste support
@@ -687,11 +1073,14 @@ export default function App() {
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'o') {
         e.preventDefault();
         imageInputRef.current?.click();
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        handleSaveProject();
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'e') {
         if (!mediaRef.current.loaded) return;
         e.preventDefault();
         setExportModalOpen(true);
-      } else if (!inField && mediaRef.current.loaded) {
+      } else if (!inField && mediaRef.current.loaded && activeEnv === 'studio') {
         if (e.key === '+' || e.key === '=') {
           e.preventDefault();
           setIsFitZoom(false);
@@ -710,7 +1099,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleRedo, handleUndo]);
+  }, [activeEnv, handleRedo, handleSaveProject, handleUndo]);
 
   // Fullscreen listener
   useEffect(() => {
@@ -869,12 +1258,11 @@ export default function App() {
         maskDrawRef.current.lastY = y;
         maskDrawRef.current.points.push({ x, y });
 
-        // Live shape preview on overlay canvas
         const octx = overlay.getContext('2d')!;
         drawMaskOverlay();
         octx.save();
         octx.strokeStyle = '#7DB8FF';
-        octx.fillStyle = 'rgba(94,162,255,0.22)';
+        octx.fillStyle = 'rgba(110,168,254,0.22)';
         octx.lineWidth = 2;
         octx.beginPath();
         if (tool === 'rect') {
@@ -986,77 +1374,13 @@ export default function App() {
     showToast('success', 'Extracted 6 dominant colors from source image');
   }, [showToast, updateState]);
 
-  // Preset Handlers
-  const handleApplyPreset = useCallback(
-    (presetId: string) => {
-      const builtin = BUILTIN_PRESETS.find((p) => p.id === presetId);
-      if (builtin) {
-        setState((prev) => {
-          const next = builtin.apply(prev);
-          setHistory((h) => pushHistoryState(h, next));
-          return next;
-        });
-        setSelectedPresetId(presetId);
-        showToast('info', `Applied preset "${builtin.name}"`);
-        return;
-      }
-      const custom = customPresets.find((p) => p.id === presetId);
-      if (custom) {
-        const cloned = JSON.parse(JSON.stringify(custom.state)) as StudioState;
-        setState(cloned);
-        setHistory((h) => pushHistoryState(h, cloned));
-        setSelectedPresetId(presetId);
-        showToast('info', `Applied saved preset "${custom.name}"`);
-      }
-    },
-    [customPresets, showToast]
-  );
-
-  const handleSavePreset = useCallback(
-    (name: string) => {
-      const newPreset: CustomPreset = {
-        id: `custom_${Date.now()}`,
-        name,
-        engine: stateRef.current.activeEngine,
-        state: JSON.parse(JSON.stringify(stateRef.current)),
-      };
-      setCustomPresets((prev) => {
-        const next = [...prev, newPreset];
-        try {
-          localStorage.setItem(CUSTOM_PRESETS_STORAGE_KEY, JSON.stringify(next));
-        } catch {
-          // ignore storage quota errors
-        }
-        return next;
-      });
-      setSelectedPresetId(newPreset.id);
-      showToast('success', `Saved preset "${name}"`);
-    },
-    [showToast]
-  );
-
-  const handleDeleteCustomPreset = useCallback(
-    (presetId: string) => {
-      setCustomPresets((prev) => {
-        const next = prev.filter((p) => p.id !== presetId);
-        try {
-          localStorage.setItem(CUSTOM_PRESETS_STORAGE_KEY, JSON.stringify(next));
-        } catch {
-          // ignore
-        }
-        return next;
-      });
-      setSelectedPresetId('');
-      showToast('info', 'Deleted custom preset');
-    },
-    [showToast]
-  );
-
-  // Copy ASCII plain text
   const handleCopyAscii = useCallback(() => {
     const text = lastAsciiTextRef.current;
     if (!text.trim()) {
-      showToast('info', 'Current geometric mode has no plain-text ASCII glyphs; switch to an ASCII typography engine.');
+      showToast(
+        'info',
+        'Current geometric engine produces shapes rather than plain-text glyphs; switch to an ASCII typography engine.'
+      );
       return;
     }
     navigator.clipboard
@@ -1065,7 +1389,6 @@ export default function App() {
       .catch(() => showToast('error', 'Clipboard write permission was blocked by the browser.'));
   }, [showToast]);
 
-  // Build genuine vector SVG string (zero raster <image> tags)
   const buildCurrentVectorSvg = useCallback(
     (cfg: ExportConfig): string => {
       ensureOffscreenCanvases();
@@ -1106,15 +1429,6 @@ export default function App() {
     [ensureOffscreenCanvases]
   );
 
-  const handleQuickExportSvg = useCallback(() => {
-    if (!mediaRef.current.loaded) return;
-    const cfg = stateRef.current.exportCfg;
-    const svg = buildCurrentVectorSvg(cfg);
-    const name = (cfg.filename.trim() || 'asciom_vector').replace(/[^a-zA-Z0-9_-]/g, '_');
-    downloadBlob(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }), `${name}.svg`);
-    showToast('success', `Exported editable vector ${name}.svg`);
-  }, [buildCurrentVectorSvg, showToast]);
-
   // Full Export Pipeline (PNG, JPEG, WebP, SVG, TXT, GIF, WebM, MP4)
   const handleRunExport = useCallback(async () => {
     if (!mediaRef.current.loaded || isExporting) return;
@@ -1124,6 +1438,7 @@ export default function App() {
     setIsExporting(true);
     setExportProgress(12);
     setExportMessage(`Preparing ${cfg.format.toUpperCase()} export…`);
+    setExportStatusText(`Exporting ${cfg.format.toUpperCase()}…`);
 
     try {
       ensureOffscreenCanvases();
@@ -1138,6 +1453,7 @@ export default function App() {
         downloadBlob(new Blob([text], { type: 'text/plain;charset=utf-8' }), `${safeName}.txt`);
         setExportProgress(100);
         setExportMessage('Saved plain-text ASCII file.');
+        setExportStatusText(`Exported ${safeName}.txt`);
         showToast('success', `Exported ${safeName}.txt`);
         return;
       }
@@ -1149,6 +1465,7 @@ export default function App() {
         downloadBlob(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }), `${safeName}.svg`);
         setExportProgress(100);
         setExportMessage('Saved editable vector SVG.');
+        setExportStatusText(`Exported ${safeName}.svg`);
         showToast('success', `Exported vector ${safeName}.svg`);
         return;
       }
@@ -1197,6 +1514,7 @@ export default function App() {
         downloadBlob(blob, `${safeName}.${ext}`);
         setExportProgress(100);
         setExportMessage(`Downloaded ${safeName}.${ext}`);
+        setExportStatusText(`Exported ${safeName}.${ext}`);
         showToast('success', `Exported ${safeName}.${ext} (${outW}×${outH})`);
         return;
       }
@@ -1270,6 +1588,7 @@ export default function App() {
         downloadBlob(gifBlob, `${safeName}.gif`);
         setExportProgress(100);
         setExportMessage(`Downloaded ${safeName}.gif`);
+        setExportStatusText(`Exported ${safeName}.gif`);
         showToast('success', `Exported animated ${safeName}.gif (${totalFrames} frames)`);
         return;
       }
@@ -1328,7 +1647,9 @@ export default function App() {
           }
           renderFrameNow(phase);
           setExportProgress(Math.min(96, Math.round((elapsed / totalMs) * 95)));
-          setExportMessage(`Recording ${actualExt.toUpperCase()} (${(elapsed / 1000).toFixed(1)}s / ${cfg.duration.toFixed(1)}s)…`);
+          setExportMessage(
+            `Recording ${actualExt.toUpperCase()} (${(elapsed / 1000).toFixed(1)}s / ${cfg.duration.toFixed(1)}s)…`
+          );
           await new Promise((r) => setTimeout(r, Math.round(1000 / fps)));
         }
 
@@ -1338,11 +1659,13 @@ export default function App() {
         downloadBlob(videoBlob, `${safeName}.${actualExt}`);
         setExportProgress(100);
         setExportMessage(`Downloaded ${safeName}.${actualExt}`);
+        setExportStatusText(`Exported ${safeName}.${actualExt}`);
         showToast('success', `Exported ${safeName}.${actualExt}`);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Export failed.';
       setExportMessage(msg);
+      setExportStatusText('');
       showToast('error', msg);
     } finally {
       setIsExporting(false);
@@ -1390,6 +1713,18 @@ export default function App() {
     }
   };
 
+  const handleSelectEngine = (eng: EngineId) => {
+    if (eng !== 'video' && isPlaying) stopPlayback();
+    updateState((prev) => ({ ...prev, activeEngine: eng }), true);
+  };
+
+  const handleCycleBackdrop = () => {
+    setBackdrop((prev) => {
+      const idx = BACKDROP_ORDER.indexOf(prev);
+      return BACKDROP_ORDER[(idx + 1) % BACKDROP_ORDER.length];
+    });
+  };
+
   const canUndo = history.index > 0;
   const canRedo = history.index < history.entries.length - 1;
 
@@ -1427,72 +1762,62 @@ export default function App() {
         }}
       />
 
-      {/* PERMANENT TOP BAR */}
-      <TopBar
+      {/* PERMANENT HYBRID STUDIO TOP BAR */}
+      <WorkspaceToolbar
+        activeEnv={activeEnv}
+        projectName={projectName}
+        isProjectDirty={isProjectDirty}
         hasMedia={media.loaded}
         canUndo={canUndo}
         canRedo={canRedo}
-        viewMode={state.viewMode}
-        checkerBg={state.checkerBg}
+        projectCount={savedProjects.length}
+        onChangeEnv={(env) => {
+          if (env !== 'studio' && isPlaying) stopPlayback();
+          setActiveEnv(env);
+        }}
+        onRenameProject={handleRenameCurrentProject}
+        onSaveProject={handleSaveProject}
+        onNewProject={handleNewBlankProject}
         onImportImage={() => imageInputRef.current?.click()}
         onImportVideo={() => videoInputRef.current?.click()}
-        onLoadSample={handleLoadSample}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
         onOpenExport={() => {
           setExportProgress(0);
           setExportMessage('');
           setExportModalOpen(true);
         }}
-        onQuickExportSvg={handleQuickExportSvg}
-        onCopyAscii={handleCopyAscii}
-        onOpenSavePreset={() => setPresetModalOpen(true)}
-        onUndo={handleUndo}
-        onRedo={handleRedo}
-        onResetEngine={handleResetEngine}
-        onResetAll={handleResetAll}
-        onSetViewMode={(mode: ViewMode) =>
-          updateState((prev) => ({ ...prev, viewMode: mode }), false)
-        }
-        onToggleChecker={() =>
-          updateState((prev) => ({ ...prev, checkerBg: !prev.checkerBg }), false)
-        }
-        onZoomIn={() => {
-          setIsFitZoom(false);
-          setZoom((z) => clamp(Number((z * 1.18).toFixed(2)), 0.25, 6));
-        }}
-        onZoomOut={() => {
-          setIsFitZoom(false);
-          setZoom((z) => clamp(Number((z / 1.18).toFixed(2)), 0.25, 6));
-        }}
-        onZoomFit={() => {
-          setZoom(1);
-          setIsFitZoom(true);
-          setPan({ x: 0, y: 0 });
-        }}
-        onToggleFullscreen={handleToggleFullscreen}
       />
 
-      {/* FIXED 3-COLUMN DESKTOP WORKSPACE / RESPONSIVE MOBILE WORKSPACE */}
-      <main className="flex-1 min-h-0 flex flex-col lg:flex-row gap-2.5 p-2.5 overflow-hidden">
-        {/* DESKTOP LEFT PANEL — Fixed 248px width */}
-        <LeftEnginePanel
+      {/* ENVIRONMENT 1: STUDIO (Kept mounted so loaded media, canvases & zoom persist across tabs) */}
+      <main
+        data-testid="studio-environment"
+        className={
+          activeEnv === 'studio'
+            ? 'flex-1 min-h-0 flex flex-col md:flex-row gap-2.5 p-2.5 overflow-hidden'
+            : 'hidden'
+        }
+      >
+        {/* DESKTOP LEFT PANEL — 5 Visual Families (236px) */}
+        <EngineNavigator
           activeEngine={state.activeEngine}
-          onSelectEngine={(eng: EngineId) => {
-            if (eng !== 'video' && isPlaying) stopPlayback();
-            updateState((prev) => ({ ...prev, activeEngine: eng }), true);
-          }}
-          className="hidden lg:flex w-[248px] shrink-0"
+          onSelectEngine={handleSelectEngine}
+          onOpenExplore={() => setActiveEnv('explore')}
+          className="hidden lg:flex w-[236px] shrink-0"
         />
 
-        {/* PERMANENT CENTRAL PREVIEW */}
-        <div className="h-[44vh] min-h-[250px] lg:h-auto lg:flex-1 min-w-0 min-h-0 flex">
-          <CentralPreview
+        {/* CENTRAL PREVIEW WORKSPACE (Dominant on Desktop, Tablet, and Mobile) */}
+        <div className="h-[44vh] min-h-[240px] md:h-auto md:flex-1 min-w-0 min-h-0 flex">
+          <PreviewWorkspace
             media={media}
             state={state}
+            backdrop={backdrop}
             zoom={zoom}
             isFitZoom={isFitZoom}
             pan={pan}
             isDraggingFile={isDraggingFile}
             isFullscreen={isFullscreen}
+            isProcessing={isProcessing}
             isPlaying={isPlaying}
             videoCurrentTime={videoCurrentTime}
             videoDuration={videoDuration}
@@ -1506,15 +1831,14 @@ export default function App() {
             onImportImage={() => imageInputRef.current?.click()}
             onImportVideo={() => videoInputRef.current?.click()}
             onLoadSample={handleLoadSample}
-            onSetViewMode={(mode) =>
+            onOpenExplore={() => setActiveEnv('explore')}
+            onSetViewMode={(mode: ViewMode) =>
               updateState((prev) => ({ ...prev, viewMode: mode }), false)
             }
             onSetSplitRatio={(ratio) =>
               setState((prev) => ({ ...prev, splitRatio: ratio }))
             }
-            onToggleChecker={() =>
-              updateState((prev) => ({ ...prev, checkerBg: !prev.checkerBg }), false)
-            }
+            onCycleBackdrop={handleCycleBackdrop}
             onZoomIn={() => {
               setIsFitZoom(false);
               setZoom((z) => clamp(Number((z * 1.18).toFixed(2)), 0.25, 6));
@@ -1547,8 +1871,8 @@ export default function App() {
           />
         </div>
 
-        {/* DESKTOP RIGHT PANEL — Fixed 312px width */}
-        <RightSettingsPanel
+        {/* DESKTOP RIGHT PANEL — Contextual Properties Inspector (308px) */}
+        <PropertiesInspector
           state={state}
           customPresets={customPresets}
           selectedPresetId={selectedPresetId}
@@ -1559,57 +1883,58 @@ export default function App() {
           onApplyPreset={handleApplyPreset}
           onOpenSavePreset={() => setPresetModalOpen(true)}
           onDeleteCustomPreset={handleDeleteCustomPreset}
+          onOpenExplore={() => setActiveEnv('explore')}
           onExtractPalette={handleExtractPalette}
           onAutoDetectSubject={handleAutoDetectSubject}
           onMaskAction={handleMaskAction}
           onImportVideo={() => videoInputRef.current?.click()}
           onLoadDemoMotion={() => handleLoadSample('demo_video')}
-          className="hidden lg:flex w-[312px] shrink-0"
+          className="hidden lg:flex w-[308px] shrink-0"
         />
 
-        {/* TABLET & MOBILE TABBED PANEL DRAWER (< 1024px) */}
-        <div className="lg:hidden flex-1 min-h-0 flex flex-col gap-2 overflow-hidden">
+        {/* TABLET (md: 296px right drawer) & MOBILE (< md: bottom sheet drawer) */}
+        <div className="lg:hidden flex-1 md:flex-initial md:w-[296px] md:shrink-0 min-h-0 flex flex-col gap-2 overflow-hidden">
           <div className="glass-panel rounded-xl p-1 flex items-center gap-1 shrink-0">
             <button
               type="button"
-              data-testid="mobile-tab-engines"
-              onClick={() => setMobileTab('engines')}
-              className={`flex-1 h-8 rounded-lg text-[12px] font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-                mobileTab === 'engines'
-                  ? 'bg-[#5EA2FF]/15 text-white border border-[#5EA2FF]/35'
-                  : 'text-slate-400 hover:text-white'
+              data-testid="drawer-tab-engines"
+              onClick={() => setDrawerTab('engines')}
+              className={`flex-1 h-9 md:h-8 rounded-lg text-[12px] font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                drawerTab === 'engines'
+                  ? 'bg-[#6EA8FE]/18 text-white border border-[#6EA8FE]/40'
+                  : 'text-slate-400 hover:text-white border border-transparent'
               }`}
             >
               <Sparkles className="w-3.5 h-3.5" />
-              <span>Engines (9)</span>
+              <span>Engines</span>
             </button>
             <button
               type="button"
-              data-testid="mobile-tab-settings"
-              onClick={() => setMobileTab('settings')}
-              className={`flex-1 h-8 rounded-lg text-[12px] font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-                mobileTab === 'settings'
-                  ? 'bg-[#5EA2FF]/15 text-white border border-[#5EA2FF]/35'
-                  : 'text-slate-400 hover:text-white'
+              data-testid="drawer-tab-properties"
+              onClick={() => setDrawerTab('properties')}
+              className={`flex-1 h-9 md:h-8 rounded-lg text-[12px] font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                drawerTab === 'properties'
+                  ? 'bg-[#6EA8FE]/18 text-white border border-[#6EA8FE]/40'
+                  : 'text-slate-400 hover:text-white border border-transparent'
               }`}
             >
               <Sliders className="w-3.5 h-3.5" />
-              <span>Settings</span>
+              <span>Properties</span>
             </button>
           </div>
 
-          {mobileTab === 'engines' ? (
-            <LeftEnginePanel
+          {drawerTab === 'engines' ? (
+            <EngineNavigator
               activeEngine={state.activeEngine}
-              onSelectEngine={(eng: EngineId) => {
-                if (eng !== 'video' && isPlaying) stopPlayback();
-                updateState((prev) => ({ ...prev, activeEngine: eng }), true);
-                setMobileTab('settings');
+              onSelectEngine={(eng) => {
+                handleSelectEngine(eng);
+                setDrawerTab('properties');
               }}
+              onOpenExplore={() => setActiveEnv('explore')}
               className="flex-1 min-h-0"
             />
           ) : (
-            <RightSettingsPanel
+            <PropertiesInspector
               state={state}
               customPresets={customPresets}
               selectedPresetId={selectedPresetId}
@@ -1620,6 +1945,7 @@ export default function App() {
               onApplyPreset={handleApplyPreset}
               onOpenSavePreset={() => setPresetModalOpen(true)}
               onDeleteCustomPreset={handleDeleteCustomPreset}
+              onOpenExplore={() => setActiveEnv('explore')}
               onExtractPalette={handleExtractPalette}
               onAutoDetectSubject={handleAutoDetectSubject}
               onMaskAction={handleMaskAction}
@@ -1631,32 +1957,99 @@ export default function App() {
         </div>
       </main>
 
-      {/* PERMANENT BOTTOM BAR */}
-      <BottomBar
-        hasMedia={media.loaded}
-        canUndo={canUndo}
-        canRedo={canRedo}
-        statusText={statusText}
-        metrics={metrics}
-        media={media}
-        zoom={zoom}
-        isFitZoom={isFitZoom}
-        onUndo={handleUndo}
-        onRedo={handleRedo}
-        onResetEngine={handleResetEngine}
-        onZoomFit={() => {
-          setZoom(1);
-          setIsFitZoom(true);
-          setPan({ x: 0, y: 0 });
-        }}
-        onCopyAscii={handleCopyAscii}
-        onQuickExportSvg={handleQuickExportSvg}
-        onOpenExport={() => {
-          setExportProgress(0);
-          setExportMessage('');
-          setExportModalOpen(true);
-        }}
-      />
+      {/* ENVIRONMENT 2: EXPLORE VISUAL DISCOVERY GALLERY */}
+      {activeEnv === 'explore' && (
+        <ExploreGallery
+          hasStudioImage={media.loaded && media.type === 'image'}
+          studioMediaVersion={studioMediaVersion}
+          srcCanvasRef={srcCanvasRef}
+          activePresetId={selectedPresetId}
+          onApplyPreset={handleApplyExplorePreset}
+        />
+      )}
+
+      {/* ENVIRONMENT 3: PROJECTS LIBRARY */}
+      {activeEnv === 'projects' && (
+        <ProjectLibrary
+          projects={savedProjects}
+          currentProjectId={currentProjectId}
+          hasMedia={media.loaded}
+          onOpenProject={handleOpenProject}
+          onSaveCurrentProject={handleSaveProject}
+          onNewBlankProject={handleNewBlankProject}
+          onRenameProject={handleRenameSavedProject}
+          onDuplicateProject={handleDuplicateProject}
+          onDeleteProject={handleDeleteProject}
+          onExportProjectJson={handleExportProjectJson}
+          onImportProjectJson={handleImportProjectJson}
+          onGoToStudio={() => setActiveEnv('studio')}
+          onGoToExplore={() => setActiveEnv('explore')}
+        />
+      )}
+
+      {/* DESKTOP & TABLET BOTTOM STATUS BAR */}
+      {activeEnv === 'studio' && (
+        <BottomStatusBar
+          activeEngine={state.activeEngine}
+          hasMedia={media.loaded}
+          isProcessing={isProcessing}
+          statusText={statusText}
+          exportStatusText={exportStatusText}
+          metrics={metrics}
+          media={media}
+          zoom={zoom}
+          isFitZoom={isFitZoom}
+          canUndo={canUndo}
+          canRedo={canRedo}
+          onUndo={handleUndo}
+          onRedo={handleRedo}
+          onResetEngine={handleResetEngine}
+          onZoomFit={() => {
+            setZoom(1);
+            setIsFitZoom(true);
+            setPan({ x: 0, y: 0 });
+          }}
+          onCopyAscii={handleCopyAscii}
+        />
+      )}
+
+      {/* MOBILE BOTTOM ENVIRONMENT BAR (< 768px) */}
+      <nav
+        aria-label="Mobile Navigation"
+        className="md:hidden glass-bar h-[50px] shrink-0 border-t px-2 flex items-center justify-around z-40 select-none"
+      >
+        {(
+          [
+            { id: 'studio', label: 'Studio', icon: <Layers className="w-4 h-4" /> },
+            { id: 'explore', label: 'Explore', icon: <Compass className="w-4 h-4" /> },
+            {
+              id: 'projects',
+              label: savedProjects.length > 0 ? `Projects (${savedProjects.length})` : 'Projects',
+              icon: <FolderOpen className="w-4 h-4" />,
+            },
+          ] as { id: WorkspaceEnv; label: string; icon: React.ReactNode }[]
+        ).map((item) => {
+          const active = activeEnv === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              data-testid={`mobile-nav-${item.id}`}
+              aria-current={active ? 'page' : undefined}
+              onClick={() => {
+                if (item.id !== 'studio' && isPlaying) stopPlayback();
+                setActiveEnv(item.id);
+              }}
+              className={`flex-1 h-10 rounded-xl flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                active ? 'text-[#87BAFF]' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {item.icon}
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+      </nav>
 
       {/* EXPORT MODAL */}
       <ExportModal
@@ -1678,7 +2071,7 @@ export default function App() {
         onRunExport={handleRunExport}
       />
 
-      {/* SAVE PRESET MODAL */}
+      {/* SAVE CUSTOM PRESET MODAL */}
       <PresetModal
         open={presetModalOpen}
         activeEngine={state.activeEngine}
@@ -1692,7 +2085,7 @@ export default function App() {
           role="status"
           aria-live="polite"
           data-testid="studio-toast"
-          className="fixed bottom-14 left-1/2 -translate-x-1/2 z-50 glass-floating rounded-xl px-3.5 py-2.5 flex items-center gap-2.5 text-[12.5px] max-w-[92vw]"
+          className="fixed top-14 md:top-auto md:bottom-12 left-1/2 -translate-x-1/2 z-50 glass-floating rounded-xl px-3.5 py-2 flex items-center gap-2 text-[12.5px] max-w-[92vw]"
         >
           {toast.kind === 'error' ? (
             <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
@@ -1701,12 +2094,12 @@ export default function App() {
           ) : (
             <Info className="w-4 h-4 text-[#7DB8FF] shrink-0" />
           )}
-          <span className="text-slate-100">{toast.message}</span>
+          <span className="text-slate-100 truncate">{toast.message}</span>
           <button
             type="button"
             onClick={() => setToast(null)}
             aria-label="Dismiss notification"
-            className="text-slate-400 hover:text-white ml-1 cursor-pointer"
+            className="text-slate-400 hover:text-white ml-0.5 shrink-0 cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />
           </button>
