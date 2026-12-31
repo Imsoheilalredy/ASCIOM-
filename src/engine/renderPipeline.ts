@@ -95,6 +95,68 @@ function applyTemporalCoherence(
   scratch.prevLumaGrid = new Float32Array(lumaArr);
 }
 
+function applyStillMotionCell(
+  ch: string,
+  chars: string[],
+  r: number,
+  c: number,
+  rows: number,
+  cols: number,
+  i: number,
+  cellH: number,
+  state: StudioState,
+  animatedPhase: number
+): { ch: string; dx: number; dy: number; visible: boolean; isCursor: boolean } {
+  const sm = state.stillMotion;
+  if (!sm || sm.mode === 'none' || animatedPhase <= 0.0001) {
+    return { ch, dx: 0, dy: 0, visible: true, isCursor: false };
+  }
+
+  const intensity = clamp(sm.intensity ?? 0.65, 0.05, 1);
+  const total = Math.max(1, rows * cols);
+
+  if (sm.mode === 'typewriter') {
+    const cycle = (animatedPhase * 0.055) % 1.18;
+    const revealed = Math.floor(clamp(cycle, 0, 1) * total);
+    const cursorWidth = Math.max(1, Math.round(cols * 0.04));
+    if (i > revealed + cursorWidth) {
+      return { ch: ' ', dx: 0, dy: 0, visible: false, isCursor: false };
+    }
+    if (i >= revealed && i <= revealed + cursorWidth && cycle < 1.02) {
+      return { ch: '█', dx: 0, dy: 0, visible: true, isCursor: true };
+    }
+    return { ch, dx: 0, dy: 0, visible: true, isCursor: false };
+  }
+
+  if (sm.mode === 'wave') {
+    const wave = Math.sin(c * 0.24 + r * 0.14 - animatedPhase * 1.45);
+    const dy = wave * cellH * 0.34 * intensity;
+    const dx = Math.cos(r * 0.2 - animatedPhase * 1.1) * cellH * 0.12 * intensity;
+    let outCh = ch;
+    if (ch !== ' ' && chars.length > 2) {
+      const idx = chars.indexOf(ch);
+      if (idx >= 0) {
+        const shift = Math.round(wave * intensity * 2.2);
+        outCh = chars[clamp(idx + shift, 1, chars.length - 1)];
+      }
+    }
+    return { ch: outCh, dx, dy, visible: true, isCursor: false };
+  }
+
+  if (ch !== ' ' && chars.length > 2) {
+    const step = Math.floor(animatedPhase * 2.4);
+    const hash = seededRand(i * 1.37 + step * 19.73);
+    if (hash < 0.12 + intensity * 0.38) {
+      const idx = chars.indexOf(ch);
+      const baseIdx = idx >= 0 ? idx : Math.floor(chars.length / 2);
+      const delta = Math.round((seededRand(i * 3.1 + step * 7.3) * 2 - 1) * (1 + intensity * 3.5));
+      const nextIdx = clamp(baseIdx + delta, 1, chars.length - 1);
+      return { ch: chars[nextIdx], dx: 0, dy: 0, visible: true, isCursor: false };
+    }
+  }
+  return { ch, dx: 0, dy: 0, visible: true, isCursor: false };
+}
+
 function renderClassic(
   ctx: CanvasRenderingContext2D,
   w: number,
@@ -104,7 +166,8 @@ function renderClassic(
   scratch: RenderContextScratch,
   vectorOut: VectorGroup[] | null,
   forceTransparent: boolean,
-  scaleFactor = 1
+  scaleFactor = 1,
+  animatedPhase = 0
 ): InternalPassResult {
   const p = state.classic;
   const cellH = Math.max(4, Math.round((p.cellSize * scaleFactor) / clamp(p.resolution, 0.4, 2)));
@@ -168,18 +231,25 @@ function renderClassic(
             ? ' '
             : chars[Math.floor(seededRand(i + p.randomSeed) * chars.length)]
           : chars[clamp(Math.floor(lum * (chars.length - 1)), 0, chars.length - 1)];
-      line += ch;
-      if (ch !== ' ') {
-        const x = c * cellW;
-        const alpha = isCustomPhrase ? clamp(0.18 + lum * 0.82, 0.18, 1) : 1;
-        if (isCustomPhrase) ctx.globalAlpha = alpha;
-        ctx.fillText(ch, x, y);
+      const mot = applyStillMotionCell(ch, chars, r, c, grid.rows, grid.cols, i, cellH, state, animatedPhase);
+      if (!mot.visible) {
+        line += ' ';
+        continue;
+      }
+      const drawCh = mot.ch;
+      line += drawCh;
+      if (drawCh !== ' ') {
+        const x = c * cellW + mot.dx;
+        const yy = y + mot.dy;
+        const alpha = mot.isCursor ? 1 : isCustomPhrase ? clamp(0.18 + lum * 0.82, 0.18, 1) : 1;
+        if (isCustomPhrase || mot.isCursor) ctx.globalAlpha = alpha;
+        ctx.fillText(drawCh, x, yy);
         if (group) {
           group.elements.push({
             type: 'text',
             x,
-            y: y + cellH * 0.85,
-            ch,
+            y: yy + cellH * 0.85,
+            ch: drawCh,
             color: p.fgColor,
             opacity: alpha,
             size: cellH,
@@ -281,20 +351,29 @@ function renderLayered(
             ? ' '
             : layerPhrase[i % layerPhrase.length]
           : chars[clamp(Math.floor(norm * (chars.length - 1)), 0, chars.length - 1)];
-        rowStr += ch;
-        if (ch === ' ') continue;
-        const color = useSrcCol
-          ? `rgb(${grid.rArr[i]},${grid.gArr[i]},${grid.bArr[i]})`
-          : layer.color;
+        const mot = applyStillMotionCell(ch, chars, r, c, grid.rows, grid.cols, i, cellH, state, animatedPhase);
+        if (!mot.visible) {
+          rowStr += ' ';
+          continue;
+        }
+        const drawCh = mot.ch;
+        rowStr += drawCh;
+        if (drawCh === ' ') continue;
+        const color = mot.isCursor
+          ? '#ffffff'
+          : useSrcCol
+            ? `rgb(${grid.rArr[i]},${grid.gArr[i]},${grid.bArr[i]})`
+            : layer.color;
         ctx.fillStyle = color;
-        const x = c * cellW + (layer.offsetX || 0) * scaleFactor;
-        ctx.fillText(ch, x, y);
+        const x = c * cellW + (layer.offsetX || 0) * scaleFactor + mot.dx;
+        const yy = y + mot.dy;
+        ctx.fillText(drawCh, x, yy);
         if (group) {
           group.elements.push({
             type: 'text',
             x,
-            y: y + cellH * 0.85,
-            ch,
+            y: yy + cellH * 0.85,
+            ch: drawCh,
             color,
             size: cellH,
             font,
@@ -320,11 +399,12 @@ function renderChromatic(
   scratch: RenderContextScratch,
   vectorOut: VectorGroup[] | null,
   forceTransparent: boolean,
-  scaleFactor = 1
+  scaleFactor = 1,
+  animatedPhase = 0
 ): InternalPassResult {
   const p = state.chromatic;
   if (p.colorMode === 'multicolor_layered') {
-    return renderLayered(ctx, w, h, imgData, state, scratch, vectorOut, forceTransparent, scaleFactor, true);
+    return renderLayered(ctx, w, h, imgData, state, scratch, vectorOut, forceTransparent, scaleFactor, true, animatedPhase);
   }
 
   const cellH = Math.max(4, Math.round(p.cellSize * scaleFactor));
@@ -427,11 +507,19 @@ function renderChromatic(
           ? ' '
           : chromPhrase[i % chromPhrase.length]
         : chars[clamp(Math.floor(lum * (chars.length - 1)), 0, chars.length - 1)];
-      line += ch;
-      if (ch === ' ') continue;
+      const mot = applyStillMotionCell(ch, chars, r, c, grid.rows, grid.cols, i, cellH, state, animatedPhase);
+      if (!mot.visible) {
+        line += ' ';
+        continue;
+      }
+      const drawCh = mot.ch;
+      line += drawCh;
+      if (drawCh === ' ') continue;
 
       let rgb = adjustColorHSL(grid.rArr[i], grid.gArr[i], grid.bArr[i], p.saturation, p.hue, p.intensity);
-      if (p.colorMode === 'mono') {
+      if (mot.isCursor) {
+        rgb = [255, 255, 255];
+      } else if (p.colorMode === 'mono') {
         const v = Math.round(lum * 255);
         rgb = [v, v, v];
       } else if (p.colorMode === 'duotone') {
@@ -444,14 +532,15 @@ function renderChromatic(
 
       const col = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
       ctx.fillStyle = col;
-      const x = c * cellW;
-      ctx.fillText(ch, x, y);
+      const x = c * cellW + mot.dx;
+      const yy = y + mot.dy;
+      ctx.fillText(drawCh, x, yy);
       if (group) {
         group.elements.push({
           type: 'text',
           x,
-          y: y + cellH * 0.85,
-          ch,
+          y: yy + cellH * 0.85,
+          ch: drawCh,
           color: col,
           size: cellH,
           font: p.fontFamily,
@@ -474,7 +563,8 @@ function renderLuminous(
   scratch: RenderContextScratch,
   vectorOut: VectorGroup[] | null,
   forceTransparent: boolean,
-  scaleFactor = 1
+  scaleFactor = 1,
+  animatedPhase = 0
 ): InternalPassResult {
   const p = state.luminous;
   const cellH = Math.max(5, Math.round(p.cellSize * scaleFactor));
@@ -525,28 +615,36 @@ function renderLuminous(
           ? ' '
           : lumPhrase[i % lumPhrase.length]
         : chars[clamp(Math.floor(lum * (chars.length - 1)), 0, chars.length - 1)];
-      line += ch;
-      if (ch === ' ' || lum < 0.05) continue;
+      const mot = applyStillMotionCell(ch, chars, r, c, grid.rows, grid.cols, i, cellH, state, animatedPhase);
+      if (!mot.visible) {
+        line += ' ';
+        continue;
+      }
+      const drawCh = mot.ch;
+      line += drawCh;
+      if (drawCh === ' ' || (!mot.isCursor && lum < 0.05)) continue;
 
-      const rgb =
-        p.style === 'neon'
+      const rgb = mot.isCursor
+        ? [255, 255, 255]
+        : p.style === 'neon'
           ? adjustColorHSL(grid.rArr[i], grid.gArr[i], grid.bArr[i], 1.75, 0, 1.15)
           : baseRgb;
       const hot = Math.max(0, (lum - 0.65) / 0.35);
       const rr = clamp(Math.round((rgb[0] * (1 - hot * 0.6) + 255 * hot * 0.6) * p.charBrightness), 0, 255);
       const gg = clamp(Math.round((rgb[1] * (1 - hot * 0.6) + 255 * hot * 0.6) * p.charBrightness), 0, 255);
       const bb = clamp(Math.round((rgb[2] * (1 - hot * 0.6) + 255 * hot * 0.6) * p.charBrightness), 0, 255);
-      const alpha = clamp(lum * 1.15 * p.charOpacity, 0.08, 1);
+      const alpha = mot.isCursor ? 1 : clamp(lum * 1.15 * p.charOpacity, 0.08, 1);
 
       workCtx.fillStyle = `rgba(${rr},${gg},${bb},${alpha.toFixed(3)})`;
-      const x = c * cellW;
-      workCtx.fillText(ch, x, y);
+      const x = c * cellW + mot.dx;
+      const yy = y + mot.dy;
+      workCtx.fillText(drawCh, x, yy);
       if (group) {
         group.elements.push({
           type: 'text',
           x,
-          y: y + cellH * 0.85,
-          ch,
+          y: yy + cellH * 0.85,
+          ch: drawCh,
           color: `rgb(${rr},${gg},${bb})`,
           opacity: alpha,
           size: cellH,
@@ -1118,13 +1216,13 @@ function dispatchBaseEngine(
 ): InternalPassResult {
   switch (engId) {
     case 'classic':
-      return renderClassic(ctx, w, h, imgData, state, scratch, vectorOut, forceTransparent, scaleFactor);
+      return renderClassic(ctx, w, h, imgData, state, scratch, vectorOut, forceTransparent, scaleFactor, animatedPhase);
     case 'layered':
-      return renderLayered(ctx, w, h, imgData, state, scratch, vectorOut, forceTransparent, scaleFactor);
+      return renderLayered(ctx, w, h, imgData, state, scratch, vectorOut, forceTransparent, scaleFactor, false, animatedPhase);
     case 'chromatic':
-      return renderChromatic(ctx, w, h, imgData, state, scratch, vectorOut, forceTransparent, scaleFactor);
+      return renderChromatic(ctx, w, h, imgData, state, scratch, vectorOut, forceTransparent, scaleFactor, animatedPhase);
     case 'luminous':
-      return renderLuminous(ctx, w, h, imgData, state, scratch, vectorOut, forceTransparent, scaleFactor);
+      return renderLuminous(ctx, w, h, imgData, state, scratch, vectorOut, forceTransparent, scaleFactor, animatedPhase);
     case 'halftone':
       return renderHalftone(ctx, w, h, imgData, state, scratch, vectorOut, forceTransparent, scaleFactor);
     case 'advanced':

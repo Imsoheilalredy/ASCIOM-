@@ -1,3 +1,4 @@
+import { buildExportAudioBuffer } from './asmrAudio';
 import { clamp } from './colorUtils';
 import { drawDemoMotionFrame } from './defaults';
 import { createRenderScratch, renderStudioFrame } from './renderPipeline';
@@ -5,6 +6,7 @@ import type {
   ExportConfig,
   MediaInfo,
   StudioState,
+  VideoAudioMode,
   VideoQualityPreset,
   VideoResolutionPreset,
 } from './types';
@@ -29,6 +31,8 @@ export interface ExportVideoParams {
   maskCanvas: HTMLCanvasElement;
   hasCustomMask: boolean;
   videoEl: HTMLVideoElement | null;
+  videoFile?: File | null;
+  videoUrl?: string | null;
   isDemoVideo: boolean;
   videoDuration: number;
   trimIn: number;
@@ -46,6 +50,7 @@ export interface ExportVideoResult {
   fps: number;
   duration: number;
   totalFrames: number;
+  hasAudio: boolean;
   method: 'webcodecs' | 'mediarecorder';
 }
 
@@ -71,7 +76,6 @@ export function resolveVideoOutputDimensions(
     targetW = baseW;
     targetH = baseH;
   } else if (preset === 'source') {
-    // Cap at 1920px long edge so mobile GPUs/encoders remain stable while preserving crisp HD
     const maxEdge = 1920;
     const longEdge = Math.max(natW, natH);
     const ratio = longEdge > maxEdge ? maxEdge / longEdge : 1;
@@ -161,21 +165,18 @@ export function isWebCodecsSupported(): boolean {
   );
 }
 
-/* ============================================================================
- * Pure-TypeScript EBML / WebM Muxer (Zero External Dependencies)
- * Produces spec-compliant WebM with exact Duration, FPS, and Keyframe Clusters
- * ========================================================================== */
+function isAudioEncoderSupported(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof (window as unknown as { AudioEncoder?: unknown }).AudioEncoder === 'function' &&
+    typeof (window as unknown as { AudioData?: unknown }).AudioData === 'function'
+  );
+}
 
 function encodeVintSize(size: number): Uint8Array {
-  if (size < 0x7f) {
-    return new Uint8Array([0x80 | size]);
-  }
-  if (size < 0x3fff) {
-    return new Uint8Array([0x40 | (size >> 8), size & 0xff]);
-  }
-  if (size < 0x1fffff) {
-    return new Uint8Array([0x20 | (size >> 16), (size >> 8) & 0xff, size & 0xff]);
-  }
+  if (size < 0x7f) return new Uint8Array([0x80 | size]);
+  if (size < 0x3fff) return new Uint8Array([0x40 | (size >> 8), size & 0xff]);
+  if (size < 0x1fffff) return new Uint8Array([0x20 | (size >> 16), (size >> 8) & 0xff, size & 0xff]);
   if (size < 0x0fffffff) {
     return new Uint8Array([
       0x10 | (size >>> 24),
@@ -184,7 +185,6 @@ function encodeVintSize(size: number): Uint8Array {
       size & 0xff,
     ]);
   }
-  // 8-byte VINT for very large segments (>268 MB)
   const hi = Math.floor(size / 0x100000000);
   const lo = size >>> 0;
   return new Uint8Array([
@@ -255,7 +255,26 @@ function ebmlAscii(id: number, text: string): Uint8Array {
   return ebmlElement(id, bytes);
 }
 
+function buildOpusHead(channels: number, sampleRate: number): Uint8Array {
+  const head = new Uint8Array(19);
+  const sig = 'OpusHead';
+  for (let i = 0; i < 8; i++) head[i] = sig.charCodeAt(i);
+  head[8] = 1;
+  head[9] = channels;
+  head[10] = 312 & 0xff;
+  head[11] = (312 >> 8) & 0xff;
+  head[12] = sampleRate & 0xff;
+  head[13] = (sampleRate >> 8) & 0xff;
+  head[14] = (sampleRate >> 16) & 0xff;
+  head[15] = (sampleRate >> 24) & 0xff;
+  head[16] = 0;
+  head[17] = 0;
+  head[18] = 0;
+  return head;
+}
+
 interface MuxedChunk {
+  track: 1 | 2;
   data: Uint8Array;
   timestampMs: number;
   isKey: boolean;
@@ -266,34 +285,61 @@ class PureWebMMuxer {
   private readonly height: number;
   private readonly fps: number;
   private readonly codecId: 'V_VP9' | 'V_VP8';
+  private readonly hasAudio: boolean;
+  private readonly audioSampleRate: number;
+  private readonly audioChannels: number;
   private readonly chunks: MuxedChunk[] = [];
 
-  constructor(width: number, height: number, fps: number, codecId: 'V_VP9' | 'V_VP8') {
+  constructor(
+    width: number,
+    height: number,
+    fps: number,
+    codecId: 'V_VP9' | 'V_VP8',
+    audio?: { sampleRate: number; channels: number }
+  ) {
     this.width = width;
     this.height = height;
     this.fps = fps;
     this.codecId = codecId;
+    this.hasAudio = Boolean(audio);
+    this.audioSampleRate = audio?.sampleRate ?? 48000;
+    this.audioChannels = audio?.channels ?? 2;
   }
 
-  addChunk(data: Uint8Array, timestampUs: number, isKey: boolean): void {
+  addVideoChunk(data: Uint8Array, timestampUs: number, isKey: boolean): void {
     this.chunks.push({
+      track: 1,
       data,
       timestampMs: Math.max(0, Math.round(timestampUs / 1000)),
       isKey,
     });
   }
 
+  addAudioChunk(data: Uint8Array, timestampUs: number): void {
+    this.chunks.push({
+      track: 2,
+      data,
+      timestampMs: Math.max(0, Math.round(timestampUs / 1000)),
+      isKey: true,
+    });
+  }
+
   finalize(durationSec: number): Blob {
+    this.chunks.sort((a, b) => {
+      if (a.timestampMs !== b.timestampMs) return a.timestampMs - b.timestampMs;
+      return a.track - b.track;
+    });
+
     const ebmlHeader = ebmlElement(
       0x1a45dfa3,
       concatBytes([
-        ebmlUint(0x4286, 1), // EBMLVersion
-        ebmlUint(0x42f7, 1), // EBMLReadVersion
-        ebmlUint(0x42f2, 4), // EBMLMaxIDLength
-        ebmlUint(0x42f3, 8), // EBMLMaxSizeLength
-        ebmlAscii(0x4282, 'webm'), // DocType
-        ebmlUint(0x4287, 4), // DocTypeVersion
-        ebmlUint(0x4285, 2), // DocTypeReadVersion
+        ebmlUint(0x4286, 1),
+        ebmlUint(0x42f7, 1),
+        ebmlUint(0x42f2, 4),
+        ebmlUint(0x42f3, 8),
+        ebmlAscii(0x4282, 'webm'),
+        ebmlUint(0x4287, 4),
+        ebmlUint(0x4285, 2),
       ])
     );
 
@@ -305,37 +351,58 @@ class PureWebMMuxer {
     const info = ebmlElement(
       0x1549a966,
       concatBytes([
-        ebmlUint(0x2ad7b1, 1_000_000), // TimestampScale = 1ms
-        ebmlAscii(0x4d80, 'ASCIOM'), // MuxingApp
-        ebmlAscii(0x5741, 'ASCIOM Studio'), // WritingApp
-        ebmlFloat64(0x4489, totalDurationMs), // Duration in ms
+        ebmlUint(0x2ad7b1, 1_000_000),
+        ebmlAscii(0x4d80, 'ASCIOM'),
+        ebmlAscii(0x5741, 'ASCIOM Studio'),
+        ebmlFloat64(0x4489, totalDurationMs),
       ])
     );
 
     const defaultDurationNs = Math.round(1_000_000_000 / Math.max(1, this.fps));
     const videoMeta = ebmlElement(
       0xe0,
-      concatBytes([
-        ebmlUint(0xb0, this.width), // PixelWidth
-        ebmlUint(0xba, this.height), // PixelHeight
-      ])
+      concatBytes([ebmlUint(0xb0, this.width), ebmlUint(0xba, this.height)])
     );
 
-    const trackEntry = ebmlElement(
+    const videoTrackEntry = ebmlElement(
       0xae,
       concatBytes([
-        ebmlUint(0xd7, 1), // TrackNumber
-        ebmlUint(0x73c5, 1), // TrackUID
-        ebmlUint(0x83, 1), // TrackType: video
-        ebmlAscii(0x86, this.codecId), // CodecID
-        ebmlUint(0x23e383, defaultDurationNs), // DefaultDuration
+        ebmlUint(0xd7, 1),
+        ebmlUint(0x73c5, 1),
+        ebmlUint(0x83, 1),
+        ebmlAscii(0x86, this.codecId),
+        ebmlUint(0x23e383, defaultDurationNs),
         videoMeta,
       ])
     );
 
-    const tracks = ebmlElement(0x1654ae6b, trackEntry);
+    const trackEntries: Uint8Array[] = [videoTrackEntry];
+    if (this.hasAudio) {
+      const audioMeta = ebmlElement(
+        0xe1,
+        concatBytes([
+          ebmlFloat64(0xb5, this.audioSampleRate),
+          ebmlUint(0x9f, this.audioChannels),
+        ])
+      );
+      const audioTrackEntry = ebmlElement(
+        0xae,
+        concatBytes([
+          ebmlUint(0xd7, 2),
+          ebmlUint(0x73c5, 2),
+          ebmlUint(0x83, 2),
+          ebmlAscii(0x86, 'A_OPUS'),
+          ebmlElement(0x63a2, buildOpusHead(this.audioChannels, this.audioSampleRate)),
+          ebmlUint(0x56aa, 6_500_000),
+          ebmlUint(0x56bb, 80_000_000),
+          audioMeta,
+        ])
+      );
+      trackEntries.push(audioTrackEntry);
+    }
 
-    // Group chunks into Clusters (new cluster on keyframe or >= 30s relative offset)
+    const tracks = ebmlElement(0x1654ae6b, concatBytes(trackEntries));
+
     const clusterBlobs: BlobPart[] = [];
     let clusterParts: Uint8Array[] = [];
     let clusterStartMs = 0;
@@ -350,14 +417,19 @@ class PureWebMMuxer {
     for (let i = 0; i < this.chunks.length; i++) {
       const ch = this.chunks[i];
       const rel = ch.timestampMs - clusterStartMs;
-      if (clusterParts.length === 0 || (ch.isKey && rel > 0) || rel >= 30000 || rel < 0) {
+      const startNew =
+        clusterParts.length === 0 ||
+        (ch.track === 1 && ch.isKey && rel > 0) ||
+        rel >= 30000 ||
+        rel < 0;
+      if (startNew) {
         flushCluster();
         clusterStartMs = ch.timestampMs;
       }
 
       const relTs = clamp(ch.timestampMs - clusterStartMs, -32768, 32767);
       const header = new Uint8Array(4);
-      header[0] = 0x81; // Track 1 VINT
+      header[0] = 0x80 | ch.track;
       header[1] = (relTs >> 8) & 0xff;
       header[2] = relTs & 0xff;
       header[3] = ch.isKey ? 0x80 : 0x00;
@@ -367,7 +439,6 @@ class PureWebMMuxer {
     }
     flushCluster();
 
-    // Compute exact Segment size
     let segmentDataSize = info.byteLength + tracks.byteLength;
     for (let i = 0; i < clusterBlobs.length; i++) {
       segmentDataSize += (clusterBlobs[i] as Uint8Array).byteLength;
@@ -378,15 +449,18 @@ class PureWebMMuxer {
       encodeVintSize(segmentDataSize),
     ]);
 
-    return new Blob([ebmlHeader as unknown as BlobPart, segmentHeader as unknown as BlobPart, info as unknown as BlobPart, tracks as unknown as BlobPart, ...clusterBlobs], {
-      type: 'video/webm',
-    });
+    return new Blob(
+      [
+        ebmlHeader as unknown as BlobPart,
+        segmentHeader as unknown as BlobPart,
+        info as unknown as BlobPart,
+        tracks as unknown as BlobPart,
+        ...clusterBlobs,
+      ],
+      { type: 'video/webm' }
+    );
   }
 }
-
-/* ============================================================================
- * Deterministic Video Seeking & Frame Rendering Helpers
- * ========================================================================== */
 
 async function seekVideoExact(video: HTMLVideoElement, targetTime: number): Promise<void> {
   const safeMax = Number.isFinite(video.duration) && video.duration > 0.05 ? video.duration - 0.02 : 0;
@@ -425,16 +499,95 @@ function checkAborted(signal?: AbortSignal): void {
   }
 }
 
-/* ============================================================================
- * Path A: Offline Frame-by-Frame WebCodecs Encoder (Zero Frame Drops, Crisp HD)
- * ========================================================================== */
+async function encodeOpusAudioToMuxer(
+  audioBuffer: AudioBuffer,
+  muxer: PureWebMMuxer,
+  signal?: AbortSignal
+): Promise<boolean> {
+  if (!isAudioEncoderSupported()) return false;
+
+  const sampleRate = audioBuffer.sampleRate;
+  const channels = Math.min(2, audioBuffer.numberOfChannels);
+  const support = await AudioEncoder.isConfigSupported({
+    codec: 'opus',
+    sampleRate,
+    numberOfChannels: channels,
+    bitrate: 128_000,
+  }).catch(() => ({ supported: false }));
+
+  if (!support.supported) return false;
+
+  let encError: Error | null = null;
+  const encoder = new AudioEncoder({
+    output: (chunk) => {
+      const bytes = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(bytes);
+      muxer.addAudioChunk(bytes, chunk.timestamp);
+    },
+    error: (err) => {
+      encError = err instanceof Error ? err : new Error(String(err));
+    },
+  });
+
+  encoder.configure({
+    codec: 'opus',
+    sampleRate,
+    numberOfChannels: channels,
+    bitrate: 128_000,
+  });
+
+  const ch0 = audioBuffer.getChannelData(0);
+  const ch1 = channels > 1 ? audioBuffer.getChannelData(1) : ch0;
+  const totalFrames = audioBuffer.length;
+  const chunkFrames = Math.round(sampleRate * 0.02);
+
+  try {
+    for (let offset = 0; offset < totalFrames; offset += chunkFrames) {
+      checkAborted(signal);
+      if (encError) throw encError;
+      const len = Math.min(chunkFrames, totalFrames - offset);
+      const planar = new Float32Array(len * channels);
+      planar.set(ch0.subarray(offset, offset + len), 0);
+      if (channels > 1) {
+        planar.set(ch1.subarray(offset, offset + len), len);
+      }
+
+      const audioData = new AudioData({
+        format: 'f32-planar',
+        sampleRate,
+        numberOfFrames: len,
+        numberOfChannels: channels,
+        timestamp: Math.round((offset / sampleRate) * 1_000_000),
+        data: planar,
+      });
+      try {
+        encoder.encode(audioData);
+      } finally {
+        audioData.close();
+      }
+      if (encoder.encodeQueueSize > 20) {
+        await yieldToUI(4);
+      }
+    }
+    await encoder.flush();
+    if (encError) throw encError;
+    return true;
+  } finally {
+    try {
+      if (encoder.state !== 'closed') encoder.close();
+    } catch {
+      // ignore
+    }
+  }
+}
 
 async function exportWithWebCodecs(
   params: ExportVideoParams,
   dims: VideoOutputDimensions,
   range: VideoExportRange,
   fps: number,
-  bitrate: number
+  bitrate: number,
+  audioBuffer: AudioBuffer | null
 ): Promise<ExportVideoResult> {
   const {
     media,
@@ -477,14 +630,24 @@ async function exportWithWebCodecs(
     throw new Error('NO_WEBCODECS_SUPPORT');
   }
 
-  const muxer = new PureWebMMuxer(dims.width, dims.height, fps, selectedCodec.muxId);
+  const canMuxAudio = Boolean(audioBuffer) && isAudioEncoderSupported();
+  const muxer = new PureWebMMuxer(
+    dims.width,
+    dims.height,
+    fps,
+    selectedCodec.muxId,
+    canMuxAudio && audioBuffer
+      ? { sampleRate: audioBuffer.sampleRate, channels: Math.min(2, audioBuffer.numberOfChannels) }
+      : undefined
+  );
+
   let encoderError: Error | null = null;
 
   const encoder = new VideoEncoder({
     output: (chunk) => {
       const buf = new Uint8Array(chunk.byteLength);
       chunk.copyTo(buf);
-      muxer.addChunk(buf, chunk.timestamp, chunk.type === 'key');
+      muxer.addVideoChunk(buf, chunk.timestamp, chunk.type === 'key');
     },
     error: (err) => {
       encoderError = err instanceof Error ? err : new Error(String(err));
@@ -500,7 +663,6 @@ async function exportWithWebCodecs(
     bitrateMode: 'variable',
   });
 
-  // Dedicated high-resolution source & output offscreen canvases
   const hiSrcCanvas = document.createElement('canvas');
   hiSrcCanvas.width = dims.width;
   hiSrcCanvas.height = dims.height;
@@ -514,6 +676,7 @@ async function exportWithWebCodecs(
   const totalFrames = Math.max(2, Math.round(range.duration * fps));
   const frameDurationUs = Math.round(1_000_000 / fps);
   const keyFrameInterval = Math.max(15, Math.round(fps * 2));
+  const motionSpeed = state.stillMotion?.speed ?? 1;
 
   const isRealVid = media.type === 'video' && !isDemoVideo && videoEl !== null;
   const prevTime = isRealVid && videoEl ? videoEl.currentTime : 0;
@@ -522,7 +685,6 @@ async function exportWithWebCodecs(
     videoEl.pause();
   }
 
-  // If exporting a still image as motion video, pre-copy source once
   if (!isRealVid && !isDemoVideo) {
     hiSrcCtx.clearRect(0, 0, dims.width, dims.height);
     hiSrcCtx.drawImage(srcCanvas, 0, 0, dims.width, dims.height);
@@ -553,10 +715,9 @@ async function exportWithWebCodecs(
         collectVector: false,
         forceTransparent: false,
         scaleFactor: dims.scaleFactor,
-        animatedPhase: (i / fps) * 6,
+        animatedPhase: (i / fps) * motionSpeed * 4,
       });
 
-      // Backpressure to prevent mobile RAM spikes on long videos
       while (encoder.encodeQueueSize > 5) {
         checkAborted(signal);
         await yieldToUI(8);
@@ -573,22 +734,28 @@ async function exportWithWebCodecs(
         frame.close();
       }
 
-      const pct = Math.min(95, Math.round(((i + 1) / totalFrames) * 94));
+      const pct = Math.min(90, Math.round(((i + 1) / totalFrames) * 89));
       onProgress?.(
         pct,
         `Rendering HD frame ${i + 1} / ${totalFrames} (${dims.width}×${dims.height} @ ${fps}fps)…`
       );
 
-      // Keep mobile browser UI responsive
       if (i % 2 === 0) {
         await yieldToUI(0);
       }
     }
 
-    onProgress?.(97, 'Finalizing WebM container…');
+    onProgress?.(93, 'Flushing video encoder…');
     await encoder.flush();
     if (encoderError) throw encoderError;
 
+    let audioMuxed = false;
+    if (canMuxAudio && audioBuffer) {
+      onProgress?.(95, 'Encoding crunchy ASMR audio track…');
+      audioMuxed = await encodeOpusAudioToMuxer(audioBuffer, muxer, signal).catch(() => false);
+    }
+
+    onProgress?.(98, 'Finalizing WebM container…');
     const blob = muxer.finalize(range.duration);
     return {
       blob,
@@ -598,35 +765,32 @@ async function exportWithWebCodecs(
       fps,
       duration: range.duration,
       totalFrames,
+      hasAudio: audioMuxed,
       method: 'webcodecs',
     };
   } finally {
     try {
       if (encoder.state !== 'closed') encoder.close();
     } catch {
-      // ignore close errors
+      // ignore
     }
     if (isRealVid && videoEl) {
       try {
         videoEl.currentTime = prevTime;
       } catch {
-        // ignore restore errors
+        // ignore
       }
     }
   }
 }
-
-/* ============================================================================
- * Path B: High-Resolution, High-Bitrate MediaRecorder Fallback
- * Used for native MP4 recording or browsers without WebCodecs
- * ========================================================================== */
 
 async function exportWithMediaRecorder(
   params: ExportVideoParams,
   dims: VideoOutputDimensions,
   range: VideoExportRange,
   fps: number,
-  bitrate: number
+  bitrate: number,
+  audioBuffer: AudioBuffer | null
 ): Promise<ExportVideoResult> {
   const {
     media,
@@ -659,21 +823,51 @@ async function exportWithMediaRecorder(
     throw new Error('Canvas stream capture is not supported in this browser.');
   }
 
-  // Avoid hardcoding low H.264 level (e.g. avc1.42E01E caps at SD 720x480 and fails on HD/Original)
+  const hasAudioTrack = Boolean(audioBuffer);
   const mimeCandidates = preferMp4
-    ? ['video/mp4;codecs=avc1', 'video/mp4']
-    : ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
+    ? hasAudioTrack
+      ? ['video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4;codecs=avc1', 'video/mp4']
+      : ['video/mp4;codecs=avc1', 'video/mp4']
+    : hasAudioTrack
+      ? ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm']
+      : ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
+
   const chosenMime = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
   const actualExt: 'mp4' | 'webm' = chosenMime.includes('mp4') ? 'mp4' : 'webm';
 
-  const stream = hiOutCanvas.captureStream(fps);
-  const videoTrack = stream.getVideoTracks()[0] as
+  const canvasStream = hiOutCanvas.captureStream(fps);
+  const videoTrack = canvasStream.getVideoTracks()[0] as
     | (MediaStreamTrack & { requestFrame?: () => void })
     | undefined;
+
+  let audioCtx: AudioContext | null = null;
+  let audioSource: AudioBufferSourceNode | null = null;
+  const combinedTracks: MediaStreamTrack[] = [...canvasStream.getVideoTracks()];
+
+  if (audioBuffer) {
+    try {
+      const AudioCtxCtor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtxCtor) {
+        audioCtx = new AudioCtxCtor({ sampleRate: audioBuffer.sampleRate });
+        const dest = audioCtx.createMediaStreamDestination();
+        audioSource = audioCtx.createBufferSource();
+        audioSource.buffer = audioBuffer;
+        audioSource.connect(dest);
+        dest.stream.getAudioTracks().forEach((tr) => combinedTracks.push(tr));
+      }
+    } catch {
+      audioCtx = null;
+      audioSource = null;
+    }
+  }
+
+  const combinedStream = new MediaStream(combinedTracks);
   const chunks: BlobPart[] = [];
   const recorder = chosenMime
-    ? new MediaRecorder(stream, { mimeType: chosenMime, videoBitsPerSecond: bitrate })
-    : new MediaRecorder(stream, { videoBitsPerSecond: bitrate });
+    ? new MediaRecorder(combinedStream, { mimeType: chosenMime, videoBitsPerSecond: bitrate })
+    : new MediaRecorder(combinedStream, { videoBitsPerSecond: bitrate });
 
   recorder.ondataavailable = (ev) => {
     if (ev.data && ev.data.size > 0) chunks.push(ev.data);
@@ -691,6 +885,7 @@ async function exportWithMediaRecorder(
   const isRealVid = media.type === 'video' && !isDemoVideo && videoEl !== null;
   const prevTime = isRealVid && videoEl ? videoEl.currentTime : 0;
   const wasPaused = isRealVid && videoEl ? videoEl.paused : true;
+  const motionSpeed = state.stillMotion?.speed ?? 1;
 
   if (!isRealVid && !isDemoVideo) {
     hiSrcCtx.clearRect(0, 0, dims.width, dims.height);
@@ -705,6 +900,11 @@ async function exportWithMediaRecorder(
   const totalFrames = Math.max(2, Math.round(range.duration * fps));
   const frameMs = 1000 / fps;
   recorder.start(250);
+
+  if (audioCtx && audioSource) {
+    await audioCtx.resume().catch(() => {});
+    audioSource.start(0);
+  }
 
   const startedAt = performance.now();
   let frameIndex = 0;
@@ -740,7 +940,7 @@ async function exportWithMediaRecorder(
         collectVector: false,
         forceTransparent: false,
         scaleFactor: dims.scaleFactor,
-        animatedPhase: (frameIndex / fps) * 6,
+        animatedPhase: (frameIndex / fps) * motionSpeed * 4,
       });
 
       videoTrack?.requestFrame?.();
@@ -752,6 +952,7 @@ async function exportWithMediaRecorder(
         `Recording ${actualExt.toUpperCase()} (${(frameIndex / fps).toFixed(1)}s / ${range.duration.toFixed(1)}s)…`
       );
     }
+
     if (recorder.state === 'recording') {
       try {
         recorder.requestData();
@@ -768,7 +969,13 @@ async function exportWithMediaRecorder(
         // ignore
       }
     }
-    stream.getTracks().forEach((tr) => tr.stop());
+    try {
+      audioSource?.stop();
+    } catch {
+      // ignore
+    }
+    await audioCtx?.close().catch(() => {});
+    combinedStream.getTracks().forEach((tr) => tr.stop());
     if (isRealVid && videoEl) {
       if (wasPaused) videoEl.pause();
       try {
@@ -781,7 +988,13 @@ async function exportWithMediaRecorder(
   }
 
   const blob = await donePromise;
-  stream.getTracks().forEach((tr) => tr.stop());
+  try {
+    audioSource?.stop();
+  } catch {
+    // ignore
+  }
+  await audioCtx?.close().catch(() => {});
+  combinedStream.getTracks().forEach((tr) => tr.stop());
   if (isRealVid && videoEl) {
     if (wasPaused) videoEl.pause();
     try {
@@ -803,13 +1016,10 @@ async function exportWithMediaRecorder(
     fps,
     duration: range.duration,
     totalFrames,
+    hasAudio: Boolean(audioSource),
     method: 'mediarecorder',
   };
 }
-
-/* ============================================================================
- * Public Entry Point
- * ========================================================================== */
 
 export async function exportStudioVideo(params: ExportVideoParams): Promise<ExportVideoResult> {
   const fps = clamp(Math.round(params.cfg.fps || 30), 10, 60);
@@ -828,37 +1038,50 @@ export async function exportStudioVideo(params: ExportVideoParams): Promise<Expo
     params.cfg.videoQuality ?? 'high'
   );
 
-  // Prefer deterministic offline WebCodecs rendering for WebM (and when MP4 is unsupported)
+  const audioMode: VideoAudioMode =
+    params.cfg.audioMode ?? (params.cfg.keepAudio ? 'asmr' : 'mute');
+  let audioBuffer: AudioBuffer | null = null;
+  if (audioMode !== 'mute') {
+    params.onProgress?.(4, audioMode === 'asmr' ? 'Synthesizing crunchy ASMR audio…' : 'Preparing original audio…');
+    audioBuffer = await buildExportAudioBuffer({
+      videoFile: params.videoFile ?? null,
+      videoUrl: params.videoUrl ?? null,
+      startTime: range.startTime,
+      duration: range.duration,
+      audioMode,
+      asmrIntensity: params.cfg.asmrIntensity ?? 0.65,
+      stillMotionMode: params.state.stillMotion?.mode ?? 'none',
+    }).catch(() => null);
+  }
+
   const shouldUseWebCodecs = isWebCodecsSupported() && !params.preferMp4;
   if (shouldUseWebCodecs) {
     try {
-      return await exportWithWebCodecs(params, dims, range, fps, bitrate);
+      return await exportWithWebCodecs(params, dims, range, fps, bitrate, audioBuffer);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         throw err;
       }
-      // Fall back cleanly to high-res MediaRecorder if WebCodecs fails on this device
     }
   }
 
   try {
-    return await exportWithMediaRecorder(params, dims, range, fps, bitrate);
+    return await exportWithMediaRecorder(params, dims, range, fps, bitrate, audioBuffer);
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') {
       throw err;
     }
-    // If native MP4 MediaRecorder failed or produced an empty file on this device,
-    // automatically fall back to offline HD WebM so the download always succeeds.
     if (params.preferMp4) {
       if (isWebCodecsSupported()) {
-        return await exportWithWebCodecs(params, dims, range, fps, bitrate);
+        return await exportWithWebCodecs(params, dims, range, fps, bitrate, audioBuffer);
       }
       return await exportWithMediaRecorder(
         { ...params, preferMp4: false },
         dims,
         range,
         fps,
-        bitrate
+        bitrate,
+        audioBuffer
       );
     }
     throw err;

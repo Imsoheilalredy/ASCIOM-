@@ -270,6 +270,15 @@ export type ExportFormat = 'png' | 'jpeg' | 'webp' | 'svg' | 'txt' | 'gif' | 'we
 export type VideoRangeMode = 'full' | 'trim' | 'custom';
 export type VideoResolutionPreset = 'source' | '1080p' | '720p' | 'preview';
 export type VideoQualityPreset = 'standard' | 'high' | 'ultra';
+export type VideoAudioMode = 'asmr' | 'original' | 'mute';
+export type StillMotionMode = 'none' | 'glyph_shimmer' | 'wave' | 'typewriter';
+
+export interface StillMotionConfig {
+  mode: StillMotionMode;
+  speed: number;
+  intensity: number;
+  previewPlaying: boolean;
+}
 
 export interface ExportConfig {
   format: ExportFormat;
@@ -285,6 +294,8 @@ export interface ExportConfig {
   videoRangeMode?: VideoRangeMode;
   videoResolution?: VideoResolutionPreset;
   videoQuality?: VideoQualityPreset;
+  audioMode?: VideoAudioMode;
+  asmrIntensity?: number;
 }
 
 export interface StudioState {
@@ -302,6 +313,7 @@ export interface StudioState {
   crt: CrtConfig;
   halftone: HalftoneConfig;
   advanced: AdvancedConfig;
+  stillMotion?: StillMotionConfig;
   exportCfg: ExportConfig;
 }
 

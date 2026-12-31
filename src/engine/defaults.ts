@@ -272,6 +272,12 @@ export function createDefaultStudioState(): StudioState {
       useSourceColor: true,
       transparentBg: false,
     },
+    stillMotion: {
+      mode: 'none',
+      speed: 1,
+      intensity: 0.65,
+      previewPlaying: true,
+    },
     exportCfg: {
       format: 'png',
       filename: 'asciom_studio_export',
@@ -286,6 +292,8 @@ export function createDefaultStudioState(): StudioState {
       videoRangeMode: 'full',
       videoResolution: 'source',
       videoQuality: 'high',
+      audioMode: 'asmr',
+      asmrIntensity: 0.65,
     },
   };
 }
