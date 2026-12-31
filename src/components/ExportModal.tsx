@@ -9,12 +9,28 @@ import {
   Loader2,
   X,
 } from 'lucide-react';
-import type { ExportConfig, ExportFormat, MediaInfo } from '../engine/types';
+import {
+  isWebCodecsSupported,
+  resolveVideoBitrate,
+  resolveVideoExportRange,
+  resolveVideoOutputDimensions,
+} from '../engine/videoExporter';
+import type {
+  ExportConfig,
+  ExportFormat,
+  MediaInfo,
+  VideoQualityPreset,
+  VideoRangeMode,
+  VideoResolutionPreset,
+} from '../engine/types';
 
 export interface ExportModalProps {
   open: boolean;
   config: ExportConfig;
   media: MediaInfo;
+  videoDuration: number;
+  trimIn: number;
+  trimOut: number;
   isExporting: boolean;
   exportProgress: number;
   exportMessage: string;
@@ -23,6 +39,7 @@ export interface ExportModalProps {
   onChangeConfig: (patch: Partial<ExportConfig>) => void;
   onClose: () => void;
   onRunExport: () => void;
+  onCancelExport?: () => void;
 }
 
 const IMAGE_FORMATS: { id: ExportFormat; label: string; desc: string }[] = [
@@ -35,14 +52,38 @@ const IMAGE_FORMATS: { id: ExportFormat; label: string; desc: string }[] = [
 
 const MOTION_FORMATS: { id: ExportFormat; label: string; desc: string }[] = [
   { id: 'gif', label: 'GIF', desc: 'Animated sequence' },
-  { id: 'webm', label: 'WebM', desc: 'VP9 / VP8 video' },
+  { id: 'webm', label: 'WebM', desc: 'Offline HD VP9' },
   { id: 'mp4', label: 'MP4', desc: 'Browser H.264 / MP4' },
 ];
+
+const VIDEO_RESOLUTION_OPTIONS: { id: VideoResolutionPreset; label: string }[] = [
+  { id: 'source', label: 'Original' },
+  { id: '1080p', label: '1080p' },
+  { id: '720p', label: '720p' },
+  { id: 'preview', label: 'Preview' },
+];
+
+const VIDEO_QUALITY_OPTIONS: { id: VideoQualityPreset; label: string }[] = [
+  { id: 'standard', label: 'Standard' },
+  { id: 'high', label: 'High' },
+  { id: 'ultra', label: 'Ultra' },
+];
+
+function formatDurationLabel(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '0.0s';
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const m = Math.floor(sec / 60);
+  const s = (sec % 60).toFixed(1).padStart(4, '0');
+  return `${m}:${s}`;
+}
 
 export const ExportModal: React.FC<ExportModalProps> = ({
   open,
   config,
   media,
+  videoDuration,
+  trimIn,
+  trimOut,
   isExporting,
   exportProgress,
   exportMessage,
@@ -51,6 +92,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   onChangeConfig,
   onClose,
   onRunExport,
+  onCancelExport,
 }) => {
   useEffect(() => {
     if (!open) return;
@@ -66,10 +108,35 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const isRaster = config.format === 'png' || config.format === 'jpeg' || config.format === 'webp';
   const isSvg = config.format === 'svg';
   const isTxt = config.format === 'txt';
-  const isMotion = config.format === 'gif' || config.format === 'webm' || config.format === 'mp4';
+  const isGif = config.format === 'gif';
+  const isVideo = config.format === 'webm' || config.format === 'mp4';
+  const isMotion = isGif || isVideo;
 
-  const outW = Math.round(media.canvasWidth * config.scale);
-  const outH = Math.round(media.canvasHeight * config.scale);
+  const hasVideoSource = media.type === 'video' && Number.isFinite(videoDuration) && videoDuration > 0.1;
+  const videoResPreset: VideoResolutionPreset = config.videoResolution ?? 'source';
+  const videoQualityPreset: VideoQualityPreset = config.videoQuality ?? 'high';
+  const videoRangeMode: VideoRangeMode = config.videoRangeMode ?? (hasVideoSource ? 'full' : 'custom');
+
+  const videoDims = resolveVideoOutputDimensions(media, videoResPreset);
+  const videoRange = resolveVideoExportRange(config, media.type, videoDuration, trimIn, trimOut);
+  const effectiveFps = isGif
+    ? Math.min(config.fps, 24)
+    : Math.min(60, Math.max(10, config.fps || 30));
+  const videoBitrateMbps = (
+    resolveVideoBitrate(videoDims.width, videoDims.height, effectiveFps, videoQualityPreset) /
+    1_000_000
+  ).toFixed(1);
+  const webCodecsReady = isWebCodecsSupported();
+
+  const outW = isVideo ? videoDims.width : Math.round(media.canvasWidth * config.scale);
+  const outH = isVideo ? videoDims.height : Math.round(media.canvasHeight * config.scale);
+
+  const customMaxDuration = hasVideoSource
+    ? Math.max(1, Number(videoDuration.toFixed(1)))
+    : 120;
+  const trimSpan = hasVideoSource
+    ? Math.max(0.2, (trimOut > trimIn ? trimOut : videoDuration) - trimIn)
+    : config.duration;
 
   return (
     <div
@@ -96,7 +163,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 Export Studio Artwork
               </h3>
               <p className="text-[11.5px] text-slate-400">
-                High-resolution raster, genuine vector SVG, text, or motion capture
+                High-resolution raster, genuine vector SVG, text, or zero-drop HD video
               </p>
             </div>
           </div>
@@ -134,9 +201,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                     disabled={isExporting}
                     onClick={() => onChangeConfig({ format: fmt.id })}
                     className={`px-2 py-2.5 rounded-xl border text-center transition-all cursor-pointer ${
-                        active
-                          ? 'bg-[#6EA8FE]/16 border-[#6EA8FE]/50 text-white'
-                          : 'bg-white/[0.03] border-white/[0.08] text-slate-300 hover:bg-white/[0.07] hover:text-white'
+                      active
+                        ? 'bg-[#6EA8FE]/16 border-[#6EA8FE]/50 text-white'
+                        : 'bg-white/[0.03] border-white/[0.08] text-slate-300 hover:bg-white/[0.07] hover:text-white'
                     }`}
                   >
                     <div className="flex justify-center mb-1 text-slate-300">
@@ -162,7 +229,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 {MOTION_FORMATS.map((fmt) => {
                   const active = config.format === fmt.id;
                   const unavailable =
-                    (fmt.id === 'mp4' && !mp4Supported) || (fmt.id === 'webm' && !webmSupported);
+                    (fmt.id === 'mp4' && !mp4Supported) ||
+                    (fmt.id === 'webm' && !webmSupported && !webCodecsReady);
                   return (
                     <button
                       key={fmt.id}
@@ -213,7 +281,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             </div>
           </div>
 
-          {/* Contextual Export Parameters */}
+          {/* Contextual Export Parameters — Still & Vector */}
           {(isRaster || isSvg) && (
             <div className="glass-surface-subtle rounded-xl p-3.5 space-y-3.5">
               <div className="flex items-center justify-between gap-4">
@@ -299,45 +367,186 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             </div>
           )}
 
+          {/* Contextual Export Parameters — Motion & Video */}
           {isMotion && (
             <div className="glass-surface-subtle rounded-xl p-3.5 space-y-3.5">
+              {/* Video Resolution */}
+              {isVideo && (
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-[12px] font-medium text-slate-300">Resolution</span>
+                  <div className="flex items-center gap-1 flex-wrap justify-end">
+                    {VIDEO_RESOLUTION_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        disabled={isExporting}
+                        onClick={() => onChangeConfig({ videoResolution: opt.id })}
+                        className={`h-7 px-2.5 rounded-lg text-[11.5px] font-medium transition-colors cursor-pointer ${
+                          videoResPreset === opt.id
+                            ? 'bg-[#6EA8FE]/20 text-white border border-[#6EA8FE]/50'
+                            : 'bg-white/[0.04] text-slate-300 border border-white/[0.07] hover:bg-white/[0.09]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Video Quality / Bitrate */}
+              {isVideo && (
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <span className="text-[12px] font-medium text-slate-300">Video Quality</span>
+                    <div className="text-[10.5px] font-mono-code text-slate-400">
+                      ~{videoBitrateMbps} Mbps target
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {VIDEO_QUALITY_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        disabled={isExporting}
+                        onClick={() => onChangeConfig({ videoQuality: opt.id })}
+                        className={`h-7 px-2.5 rounded-lg text-[11.5px] font-medium transition-colors cursor-pointer ${
+                          videoQualityPreset === opt.id
+                            ? 'bg-[#6EA8FE]/20 text-white border border-[#6EA8FE]/50'
+                            : 'bg-white/[0.04] text-slate-300 border border-white/[0.07] hover:bg-white/[0.09]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Frame Rate */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between text-[12px]">
                   <span className="text-slate-300">Frame Rate (FPS)</span>
-                  <span className="font-mono-code text-slate-200">{config.fps} fps</span>
+                  <span className="font-mono-code text-slate-200">{effectiveFps} fps</span>
                 </div>
                 <input
                   type="range"
-                  min={8}
-                  max={config.format === 'gif' ? 24 : 30}
+                  min={isGif ? 8 : 15}
+                  max={isGif ? 24 : 60}
                   step={1}
                   disabled={isExporting}
-                  value={Math.min(config.fps, config.format === 'gif' ? 24 : 30)}
+                  value={effectiveFps}
                   onChange={(e) => onChangeConfig({ fps: Number(e.target.value) })}
                   className="studio-slider"
                 />
               </div>
 
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-[12px]">
-                  <span className="text-slate-300">Capture Duration</span>
-                  <span className="font-mono-code text-slate-200">{config.duration.toFixed(1)}s</span>
+              {/* Duration / Range Mode */}
+              {isVideo && hasVideoSource ? (
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[12px] font-medium text-slate-300">Duration Range</span>
+                    <span className="text-[11px] font-mono-code text-slate-200">
+                      {formatDurationLabel(videoRange.duration)} ({Math.round(videoRange.duration * effectiveFps)} frames)
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(
+                      [
+                        { id: 'full', label: `Full (${formatDurationLabel(videoDuration)})` },
+                        { id: 'trim', label: `Trim (${formatDurationLabel(trimSpan)})` },
+                        { id: 'custom', label: 'Custom' },
+                      ] as { id: VideoRangeMode; label: string }[]
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        disabled={isExporting}
+                        onClick={() =>
+                          onChangeConfig({
+                            videoRangeMode: opt.id,
+                            ...(opt.id === 'custom'
+                              ? { duration: Math.min(customMaxDuration, Math.max(1, config.duration || customMaxDuration)) }
+                              : {}),
+                          })
+                        }
+                        className={`h-8 px-2 rounded-lg text-[11px] font-medium transition-colors cursor-pointer truncate ${
+                          videoRangeMode === opt.id
+                            ? 'bg-[#6EA8FE]/20 text-white border border-[#6EA8FE]/50'
+                            : 'bg-white/[0.04] text-slate-300 border border-white/[0.07] hover:bg-white/[0.09]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {videoRangeMode === 'custom' && (
+                    <div className="space-y-1.5 pt-1">
+                      <div className="flex items-center justify-between text-[11.5px]">
+                        <span className="text-slate-400">Custom Length (up to full video)</span>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="number"
+                            min={0.5}
+                            max={customMaxDuration}
+                            step={0.5}
+                            disabled={isExporting}
+                            value={Number(Math.min(customMaxDuration, config.duration).toFixed(1))}
+                            onChange={(e) => {
+                              const v = Number(e.target.value);
+                              if (Number.isFinite(v)) {
+                                onChangeConfig({
+                                  duration: Math.max(0.5, Math.min(customMaxDuration, v)),
+                                });
+                              }
+                            }}
+                            className="w-16 h-6 px-2 rounded bg-white/[0.06] border border-white/[0.12] text-right font-mono-code text-[11.5px] text-white focus:outline-none"
+                          />
+                          <span className="text-slate-400 font-mono-code">s</span>
+                        </div>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.5}
+                        max={customMaxDuration}
+                        step={0.5}
+                        disabled={isExporting}
+                        value={Math.min(customMaxDuration, Math.max(0.5, config.duration))}
+                        onChange={(e) => onChangeConfig({ duration: Number(e.target.value) })}
+                        className="studio-slider"
+                      />
+                    </div>
+                  )}
                 </div>
-                <input
-                  type="range"
-                  min={1}
-                  max={10}
-                  step={0.5}
-                  disabled={isExporting}
-                  value={config.duration}
-                  onChange={(e) => onChangeConfig({ duration: Number(e.target.value) })}
-                  className="studio-slider"
-                />
-              </div>
+              ) : (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[12px]">
+                    <span className="text-slate-300">Capture Duration</span>
+                    <span className="font-mono-code text-slate-200">{config.duration.toFixed(1)}s</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1}
+                    max={isGif ? 15 : 60}
+                    step={0.5}
+                    disabled={isExporting}
+                    value={Math.min(isGif ? 15 : 60, config.duration)}
+                    onChange={(e) => onChangeConfig({ duration: Number(e.target.value) })}
+                    className="studio-slider"
+                  />
+                </div>
+              )}
+
+              {isVideo && config.format === 'webm' && webCodecsReady && (
+                <p className="text-[11px] text-emerald-300/90 leading-relaxed">
+                  Offline frame-by-frame HD encoder active — renders every frame deterministically with zero frame drops at full {effectiveFps}fps.
+                </p>
+              )}
 
               {config.format === 'mp4' && !mp4Supported && (
                 <p className="text-[11.5px] text-amber-300/90 leading-relaxed">
-                  Native MediaRecorder MP4 is not supported in this browser; exporting will automatically fall back to WebM so your video still downloads cleanly.
+                  Native MediaRecorder MP4 is not supported in this browser; exporting will automatically use Offline HD WebM so your video downloads cleanly without frame drops.
                 </p>
               )}
             </div>
@@ -346,16 +555,16 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           {/* Export Progress Feedback */}
           {(isExporting || exportMessage) && (
             <div className="glass-surface-subtle rounded-xl p-3 space-y-2">
-              <div className="flex items-center justify-between text-[12px]">
-                <span className="flex items-center gap-2 text-slate-200">
+              <div className="flex items-center justify-between text-[12px] gap-2">
+                <span className="flex items-center gap-2 text-slate-200 min-w-0">
                   {isExporting ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[#5EA2FF]" />
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[#5EA2FF] shrink-0" />
                   ) : (
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                   )}
-                  <span>{exportMessage || 'Encoding export…'}</span>
+                  <span className="truncate">{exportMessage || 'Encoding export…'}</span>
                 </span>
-                <span className="font-mono-code text-slate-300">{Math.round(exportProgress)}%</span>
+                <span className="font-mono-code text-slate-300 shrink-0">{Math.round(exportProgress)}%</span>
               </div>
               <div className="w-full h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
                 <div
@@ -369,14 +578,24 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
         {/* Footer */}
         <div className="px-5 py-3.5 border-t border-white/[0.08] flex items-center justify-end gap-2 shrink-0 bg-white/[0.02]">
-          <button
-            type="button"
-            disabled={isExporting}
-            onClick={onClose}
-            className="h-8 px-3.5 rounded-lg text-[12.5px] font-medium text-slate-300 hover:text-white hover:bg-white/[0.08] disabled:opacity-40 transition-colors cursor-pointer"
-          >
-            Close
-          </button>
+          {isExporting && onCancelExport ? (
+            <button
+              type="button"
+              onClick={onCancelExport}
+              className="h-8 px-3.5 rounded-lg text-[12.5px] font-medium text-rose-300 hover:text-white bg-rose-500/15 hover:bg-rose-500/30 border border-rose-400/30 transition-colors cursor-pointer"
+            >
+              Cancel Export
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={isExporting}
+              onClick={onClose}
+              className="h-8 px-3.5 rounded-lg text-[12.5px] font-medium text-slate-300 hover:text-white hover:bg-white/[0.08] disabled:opacity-40 transition-colors cursor-pointer"
+            >
+              Close
+            </button>
+          )}
           <button
             type="button"
             data-testid="confirm-export-btn"
