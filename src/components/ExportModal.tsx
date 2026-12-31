@@ -88,7 +88,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         {/* Header */}
         <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-[#5EA2FF]/15 border border-[#5EA2FF]/30 flex items-center justify-center text-[#7DB8FF]">
+            <div className="w-8 h-8 rounded-lg bg-[#6EA8FE]/15 border border-[#6EA8FE]/30 flex items-center justify-center text-[#87BAFF]">
               <Download className="w-4 h-4" />
             </div>
             <div>
@@ -116,7 +116,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           {/* Format Selection */}
           <div className="space-y-3">
             <div className="flex items-center justify-between">
-              <span className="text-[11px] font-semibold uppercase tracking-[0.09em] text-slate-400">
+              <span className="text-[12px] font-semibold text-slate-300">
                 Still &amp; Vector Formats
               </span>
               <span className="text-[11px] font-mono-code text-slate-400">
@@ -134,9 +134,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                     disabled={isExporting}
                     onClick={() => onChangeConfig({ format: fmt.id })}
                     className={`px-2 py-2.5 rounded-xl border text-center transition-all cursor-pointer ${
-                      active
-                        ? 'bg-[#5EA2FF]/15 border-[#5EA2FF]/50 text-white'
-                        : 'bg-white/[0.03] border-white/[0.08] text-slate-300 hover:bg-white/[0.07] hover:text-white'
+                        active
+                          ? 'bg-[#6EA8FE]/16 border-[#6EA8FE]/50 text-white'
+                          : 'bg-white/[0.03] border-white/[0.08] text-slate-300 hover:bg-white/[0.07] hover:text-white'
                     }`}
                   >
                     <div className="flex justify-center mb-1 text-slate-300">
@@ -155,7 +155,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             </div>
 
             <div className="pt-1">
-              <div className="text-[11px] font-semibold uppercase tracking-[0.09em] text-slate-400 mb-2">
+              <div className="text-[12px] font-semibold text-slate-300 mb-2">
                 Animation &amp; Video Formats
               </div>
               <div className="grid grid-cols-3 gap-1.5">
@@ -172,7 +172,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                       onClick={() => onChangeConfig({ format: fmt.id })}
                       className={`px-2.5 py-2 rounded-xl border text-left transition-all cursor-pointer flex items-center gap-2 ${
                         active
-                          ? 'bg-[#5EA2FF]/15 border-[#5EA2FF]/50 text-white'
+                          ? 'bg-[#6EA8FE]/16 border-[#6EA8FE]/50 text-white'
                           : 'bg-white/[0.03] border-white/[0.08] text-slate-300 hover:bg-white/[0.07] hover:text-white'
                       }`}
                     >
@@ -227,7 +227,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                       onClick={() => onChangeConfig({ scale: sc })}
                       className={`h-7 px-2.5 rounded-lg text-[12px] font-mono-code transition-colors cursor-pointer ${
                         config.scale === sc
-                          ? 'bg-[#5EA2FF]/20 text-white border border-[#5EA2FF]/50'
+                          ? 'bg-[#6EA8FE]/20 text-white border border-[#6EA8FE]/50'
                           : 'bg-white/[0.04] text-slate-300 border border-white/[0.07] hover:bg-white/[0.09]'
                       }`}
                     >
@@ -382,7 +382,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             data-testid="confirm-export-btn"
             disabled={isExporting}
             onClick={onRunExport}
-            className="h-8 px-4 rounded-lg bg-[#5EA2FF] hover:bg-[#74B1FF] disabled:opacity-50 text-[#060A12] text-[12.5px] font-semibold flex items-center gap-1.5 transition-colors cursor-pointer shadow-[0_2px_12px_rgba(94,162,255,0.28)]"
+            className="h-8 px-4 rounded-lg bg-[#6EA8FE] hover:bg-[#82B5FF] disabled:opacity-50 text-[#070B13] text-[12.5px] font-semibold flex items-center gap-1.5 transition-colors cursor-pointer shadow-[0_2px_12px_rgba(110,168,254,0.28)]"
           >
             {isExporting ? (
               <>
