@@ -1,19 +1,25 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Check,
   ChevronLeft,
   ChevronRight,
   Compass,
   Film,
   Grid2X2,
+  Hand,
   ImagePlus,
   Loader2,
   Maximize2,
   Minimize2,
+  Paintbrush,
   Pause,
   Play,
+  Redo2,
   SlidersHorizontal,
   Sparkles,
+  Undo2,
   Upload,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -53,6 +59,7 @@ export interface PreviewWorkspaceProps {
   onZoomOut: () => void;
   onZoomFit: () => void;
   onWheelZoom: (deltaY: number) => void;
+  onSetZoom: (zoom: number) => void;
   onSetPan: (pan: { x: number; y: number }) => void;
   onToggleFullscreen: () => void;
   onTogglePlay: () => void;
@@ -62,6 +69,15 @@ export interface PreviewWorkspaceProps {
   onMaskPointerDown: (x: number, y: number) => void;
   onMaskPointerMove: (x: number, y: number) => void;
   onMaskPointerUp: (x: number, y: number) => void;
+  onMaskPointerCancel: () => void;
+  canUndoMask: boolean;
+  canRedoMask: boolean;
+  onUndoMask: () => void;
+  onRedoMask: () => void;
+  isMaskDrawing: boolean;
+  polygonPointCount: number;
+  onFinishPolygon: () => void;
+  onCancelPolygon: () => void;
 }
 
 const BACKDROP_META: Record<StageBackdrop, { label: string; stageClass: string; boxClass: string }> = {
@@ -126,6 +142,7 @@ export const PreviewWorkspace: React.FC<PreviewWorkspaceProps> = ({
   onZoomOut,
   onZoomFit,
   onWheelZoom,
+  onSetZoom,
   onSetPan,
   onToggleFullscreen,
   onTogglePlay,
@@ -135,13 +152,32 @@ export const PreviewWorkspace: React.FC<PreviewWorkspaceProps> = ({
   onMaskPointerDown,
   onMaskPointerMove,
   onMaskPointerUp,
+  onMaskPointerCancel,
+  canUndoMask,
+  canRedoMask,
+  onUndoMask,
+  onRedoMask,
+  isMaskDrawing,
+  polygonPointCount,
+  onFinishPolygon,
+  onCancelPolygon,
 }) => {
   const stageSlotRef = useRef<HTMLDivElement>(null);
   const canvasBoxRef = useRef<HTMLDivElement>(null);
   const [slotSize, setSlotSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [spacePressed, setSpacePressed] = useState(false);
-  const dragModeRef = useRef<'none' | 'pan' | 'split' | 'mask'>('none');
+  const [composeTouchMode, setComposeTouchMode] = useState<'paint' | 'pan'>('paint');
+  const dragModeRef = useRef<'none' | 'pan' | 'split' | 'mask' | 'pinch'>('none');
   const panStartRef = useRef({ clientX: 0, clientY: 0, panX: 0, panY: 0 });
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchStartRef = useRef({
+    dist: 1,
+    midX: 0,
+    midY: 0,
+    zoom: 1,
+    panX: 0,
+    panY: 0,
+  });
 
   useEffect(() => {
     const el = stageSlotRef.current;
@@ -194,20 +230,51 @@ export const PreviewWorkspace: React.FC<PreviewWorkspaceProps> = ({
     const target = e.target as HTMLElement;
     if (target.closest('[data-preview-ui="true"]')) return;
 
-    if (
+    activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore if capture is unavailable
+    }
+
+    // Two-finger Pinch-to-Zoom & Two-Finger Pan (works in ALL modes, even while Paint is active)
+    if (activePointersRef.current.size === 2) {
+      if (dragModeRef.current === 'mask') {
+        onMaskPointerCancel();
+      }
+      const pts = Array.from(activePointersRef.current.values());
+      const dist = Math.max(1, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+      const midX = (pts[0].x + pts[1].x) / 2;
+      const midY = (pts[0].y + pts[1].y) / 2;
+      pinchStartRef.current = {
+        dist,
+        midX,
+        midY,
+        zoom,
+        panX: pan.x,
+        panY: pan.y,
+      };
+      dragModeRef.current = 'pinch';
+      return;
+    }
+
+    if (activePointersRef.current.size > 2) return;
+
+    const canPaintMask =
       state.activeEngine === 'compose' &&
       !spacePressed &&
-      e.button === 0 &&
-      target.closest('[data-canvas-box="true"]')
-    ) {
+      composeTouchMode === 'paint' &&
+      (e.pointerType === 'touch' || e.pointerType === 'pen' || e.button === 0) &&
+      Boolean(target.closest('[data-canvas-box="true"]'));
+
+    if (canPaintMask) {
       dragModeRef.current = 'mask';
-      e.currentTarget.setPointerCapture(e.pointerId);
       const pt = projectToCanvas(e.clientX, e.clientY);
       onMaskPointerDown(pt.x, pt.y);
       return;
     }
 
-    if (e.button === 0 || e.button === 1) {
+    if (e.pointerType === 'touch' || e.pointerType === 'pen' || e.button === 0 || e.button === 1) {
       dragModeRef.current = 'pan';
       panStartRef.current = {
         clientX: e.clientX,
@@ -215,11 +282,28 @@ export const PreviewWorkspace: React.FC<PreviewWorkspaceProps> = ({
         panX: pan.x,
         panY: pan.y,
       };
-      e.currentTarget.setPointerCapture(e.pointerId);
     }
   };
 
   const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (activePointersRef.current.has(e.pointerId)) {
+      activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    }
+
+    if (dragModeRef.current === 'pinch' && activePointersRef.current.size >= 2) {
+      const pts = Array.from(activePointersRef.current.values());
+      const dist = Math.max(1, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+      const midX = (pts[0].x + pts[1].x) / 2;
+      const midY = (pts[0].y + pts[1].y) / 2;
+      const scaleRatio = dist / Math.max(1, pinchStartRef.current.dist);
+      onSetZoom(pinchStartRef.current.zoom * scaleRatio);
+      onSetPan({
+        x: pinchStartRef.current.panX + (midX - pinchStartRef.current.midX),
+        y: pinchStartRef.current.panY + (midY - pinchStartRef.current.midY),
+      });
+      return;
+    }
+
     if (dragModeRef.current === 'pan') {
       onSetPan({
         x: panStartRef.current.panX + (e.clientX - panStartRef.current.clientX),
@@ -232,15 +316,45 @@ export const PreviewWorkspace: React.FC<PreviewWorkspaceProps> = ({
       const rect = canvasBoxRef.current.getBoundingClientRect();
       const ratio = Math.min(0.98, Math.max(0.02, (e.clientX - rect.left) / Math.max(1, rect.width)));
       onSetSplitRatio(ratio);
+    } else if (
+      state.activeEngine === 'compose' &&
+      state.compose.tool === 'polygon' &&
+      polygonPointCount > 0 &&
+      e.pointerType === 'mouse'
+    ) {
+      const pt = projectToCanvas(e.clientX, e.clientY);
+      onMaskPointerMove(pt.x, pt.y);
     }
   };
 
   const handleStagePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    activePointersRef.current.delete(e.pointerId);
+
     if (dragModeRef.current === 'mask') {
       const pt = projectToCanvas(e.clientX, e.clientY);
       onMaskPointerUp(pt.x, pt.y);
+      dragModeRef.current = 'none';
+    } else if (dragModeRef.current === 'pinch') {
+      if (activePointersRef.current.size < 2) {
+        dragModeRef.current = 'none';
+      }
+    } else {
+      dragModeRef.current = 'none';
     }
-    dragModeRef.current = 'none';
+
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+  };
+
+  const handleStagePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    activePointersRef.current.delete(e.pointerId);
+    if (dragModeRef.current === 'mask') {
+      onMaskPointerCancel();
+    }
+    if (activePointersRef.current.size === 0) {
+      dragModeRef.current = 'none';
+    }
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
@@ -269,7 +383,8 @@ export const PreviewWorkspace: React.FC<PreviewWorkspaceProps> = ({
   };
 
   const showVideoTransport = media.loaded && (media.type === 'video' || state.activeEngine === 'video');
-  const isComposePaint = media.loaded && state.activeEngine === 'compose' && !spacePressed;
+  const isComposePaint =
+    media.loaded && state.activeEngine === 'compose' && !spacePressed && composeTouchMode === 'paint';
   const activeBackdrop = BACKDROP_META[backdrop];
 
   return (
@@ -285,7 +400,8 @@ export const PreviewWorkspace: React.FC<PreviewWorkspaceProps> = ({
       onPointerDown={handleStagePointerDown}
       onPointerMove={handleStagePointerMove}
       onPointerUp={handleStagePointerUp}
-      className={`flex-1 min-w-0 min-h-0 relative overflow-hidden rounded-2xl border border-white/[0.08] shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] flex flex-col select-none transition-colors duration-200 ${
+      onPointerCancel={handleStagePointerCancel}
+      className={`flex-1 min-w-0 min-h-0 relative overflow-hidden rounded-2xl border border-white/[0.08] shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] flex flex-col select-none touch-none transition-colors duration-200 ${
         media.loaded ? activeBackdrop.stageClass : 'bg-[#060709]'
       } ${media.loaded ? (isComposePaint ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing') : ''}`}
     >
@@ -399,6 +515,88 @@ export const PreviewWorkspace: React.FC<PreviewWorkspaceProps> = ({
         </div>
       )}
 
+      {/* FLOATING COMPOSE TOUCH & MASK ACTION BAR */}
+      {media.loaded && state.activeEngine === 'compose' && (
+        <div
+          data-preview-ui="true"
+          className="absolute top-12 sm:top-13 left-1/2 -translate-x-1/2 z-20 flex flex-wrap items-center justify-center gap-1.5 px-2 max-w-full pointer-events-none"
+        >
+          <div className="glass-floating pointer-events-auto rounded-xl p-0.5 flex items-center gap-0.5 shadow-lg">
+            <button
+              type="button"
+              onClick={() => setComposeTouchMode('paint')}
+              title="Select / Paint Mask Mode"
+              className={`h-7 px-2.5 rounded-lg text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
+                composeTouchMode === 'paint'
+                  ? 'bg-[#6EA8FE]/25 text-white border border-[#6EA8FE]/50'
+                  : 'text-slate-400 hover:text-white hover:bg-white/[0.06]'
+              }`}
+            >
+              <Paintbrush className="w-3.5 h-3.5" />
+              <span>Paint</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setComposeTouchMode('pan')}
+              title="Pan / Move Canvas Mode"
+              className={`h-7 px-2.5 rounded-lg text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
+                composeTouchMode === 'pan'
+                  ? 'bg-[#6EA8FE]/25 text-white border border-[#6EA8FE]/50'
+                  : 'text-slate-400 hover:text-white hover:bg-white/[0.06]'
+              }`}
+            >
+              <Hand className="w-3.5 h-3.5" />
+              <span>Pan</span>
+            </button>
+
+            <div className="w-px h-4 bg-white/[0.1] mx-0.5" />
+
+            <button
+              type="button"
+              disabled={!canUndoMask}
+              onClick={onUndoMask}
+              title="Undo Mask Stroke"
+              aria-label="Undo Mask"
+              className="h-7 w-7 rounded-lg flex items-center justify-center text-slate-300 hover:text-white hover:bg-white/[0.08] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={!canRedoMask}
+              onClick={onRedoMask}
+              title="Redo Mask Stroke"
+              aria-label="Redo Mask"
+              className="h-7 w-7 rounded-lg flex items-center justify-center text-slate-300 hover:text-white hover:bg-white/[0.08] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+            >
+              <Redo2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {state.compose.tool === 'polygon' && polygonPointCount > 0 && (
+            <div className="glass-floating pointer-events-auto rounded-xl p-0.5 flex items-center gap-1 shadow-lg">
+              <button
+                type="button"
+                disabled={polygonPointCount < 3}
+                onClick={onFinishPolygon}
+                className="h-7 px-2.5 rounded-lg bg-emerald-500/25 hover:bg-emerald-500/35 border border-emerald-400/45 text-emerald-200 text-[11px] font-semibold flex items-center gap-1 disabled:opacity-40 transition-colors cursor-pointer"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>Finish ({polygonPointCount})</span>
+              </button>
+              <button
+                type="button"
+                onClick={onCancelPolygon}
+                className="h-7 px-2 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/30 text-rose-200 text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Cancel</span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* SUBTLE PROCESSING INDICATOR */}
       {media.loaded && isProcessing && (
         <div className="absolute top-14 left-1/2 -translate-x-1/2 z-20 glass-floating rounded-lg px-2.5 py-1 flex items-center gap-1.5 text-[11.5px] text-slate-200 pointer-events-none">
@@ -466,8 +664,8 @@ export const PreviewWorkspace: React.FC<PreviewWorkspaceProps> = ({
                   style={{
                     display:
                       state.activeEngine === 'compose' &&
-                      state.compose.showMaskOverlay &&
-                      state.viewMode !== 'original'
+                      state.viewMode !== 'original' &&
+                      (state.compose.showMaskOverlay || isMaskDrawing || polygonPointCount > 0)
                         ? 'block'
                         : 'none',
                   }}
@@ -481,7 +679,7 @@ export const PreviewWorkspace: React.FC<PreviewWorkspaceProps> = ({
                     onPointerMove={handleSplitPointerMove}
                     onPointerUp={handleSplitPointerUp}
                     style={{ left: `${state.splitRatio * 100}%` }}
-                    className="absolute inset-y-0 -ml-3 w-6 z-20 cursor-col-resize flex items-center justify-center group"
+                    className="absolute inset-y-0 -ml-3 w-6 z-20 cursor-col-resize touch-none flex items-center justify-center group"
                   >
                     <div className="w-px h-full bg-white/80 shadow-[0_0_8px_rgba(0,0,0,0.85)]" />
                     <div className="absolute w-7 h-7 rounded-full glass-floating flex items-center justify-center text-white border border-white/30 group-hover:scale-105 transition-transform">
