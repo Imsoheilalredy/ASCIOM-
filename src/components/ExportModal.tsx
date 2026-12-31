@@ -19,6 +19,7 @@ import type {
   ExportConfig,
   ExportFormat,
   MediaInfo,
+  VideoAudioMode,
   VideoQualityPreset,
   VideoRangeMode,
   VideoResolutionPreset,
@@ -116,6 +117,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const videoResPreset: VideoResolutionPreset = config.videoResolution ?? 'source';
   const videoQualityPreset: VideoQualityPreset = config.videoQuality ?? 'high';
   const videoRangeMode: VideoRangeMode = config.videoRangeMode ?? (hasVideoSource ? 'full' : 'custom');
+  const videoAudioMode: VideoAudioMode = config.audioMode ?? (config.keepAudio ? 'asmr' : 'mute');
+  const asmrIntensity = config.asmrIntensity ?? 0.65;
 
   const videoDims = resolveVideoOutputDimensions(media, videoResPreset);
   const videoRange = resolveVideoExportRange(config, media.type, videoDuration, trimIn, trimOut);
@@ -420,6 +423,63 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                       </button>
                     ))}
                   </div>
+                </div>
+              )}
+
+              {/* Audio & Crunchy ASMR Mode */}
+              {isVideo && (
+                <div className="space-y-2 pt-0.5">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-[12px] font-medium text-slate-300">Audio Track</span>
+                    <div className="flex items-center gap-1">
+                      {(
+                        [
+                          { id: 'asmr', label: 'ASMR Crunchy' },
+                          { id: 'original', label: 'Original' },
+                          { id: 'mute', label: 'Mute' },
+                        ] as { id: VideoAudioMode; label: string }[]
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={isExporting}
+                          onClick={() =>
+                            onChangeConfig({
+                              audioMode: opt.id,
+                              keepAudio: opt.id !== 'mute',
+                            })
+                          }
+                          className={`h-7 px-2 rounded-lg text-[11px] font-medium transition-colors cursor-pointer ${
+                            videoAudioMode === opt.id
+                              ? 'bg-[#6EA8FE]/20 text-white border border-[#6EA8FE]/50'
+                              : 'bg-white/[0.04] text-slate-300 border border-white/[0.07] hover:bg-white/[0.09]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  {videoAudioMode === 'asmr' && (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-slate-400">ASMR Lo-Fi Crunch &amp; Crackle</span>
+                        <span className="font-mono-code text-slate-300">
+                          {Math.round(asmrIntensity * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.15}
+                        max={1}
+                        step={0.05}
+                        disabled={isExporting}
+                        value={asmrIntensity}
+                        onChange={(e) => onChangeConfig({ asmrIntensity: Number(e.target.value) })}
+                        className="studio-slider"
+                      />
+                    </div>
+                  )}
                 </div>
               )}
 
